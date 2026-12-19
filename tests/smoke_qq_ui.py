@@ -45,7 +45,7 @@ async def exercise():
 
     with (patch.object(plugin_messages, "_gateway_loop", return_value=(runner, asyncio.get_running_loop())),
           patch.object(maa_remote, "_settings", return_value=cfg),
-          patch.object(maa_remote, "_rpc", return_value={"text":"🖥️ MAA 状态"}) as rpc):
+          patch.object(maa_remote, "_rpc", return_value={"text":"🖥️ MAA 状态\n🟢 连接正常"}) as rpc):
         event = await receive("/maa", 1)
         menu = await maa_remote._handle(event.get_command_args(), source=event.source)
         rpc.assert_not_called()
@@ -64,13 +64,31 @@ async def exercise():
         assert (await post(target, result, plugin_id="maa_remote"))["ok"]
         body = adapter._api_request.await_args.args[2]
         assert body["markdown"]["content"] == result and "msg_id" not in body
+        assert result.startswith("## 🖥️ MAA 状态\n🟢 连接正常")
+        # Desktop QQ reference: /maa results already has a distinct first line.
+        tid = "12345678-1234-1234-1234-123456789abc"
+        raw = f"📋 启动批次 [主设备] · 成功 1/1 · 待处理 0\n✅ 基建 · 已完成（UUID：{tid}）"
+        rpc.side_effect = lambda *args: {"text":raw, "tasks":[{"id":tid, "name":"基建", "state":"SUCCESS"}]}
+        for num, cmd, first in ((3, "/maa results", "## 📋 结果查询"),
+                                (4, "/maa result start --uuid", "## 📋 启动批次 [主设备]")):
+            incoming = await receive(cmd, num)
+            reply = await maa_remote._handle(incoming.get_command_args(), source=incoming.source)
+            assert (await adapter.send(chat, reply, reply_to=incoming.message_id)).success
+            body = adapter._api_request.await_args.args[2]
+            assert body["msg_type"] == 2 and body["markdown"]["content"] == reply
+            assert reply.splitlines()[0] == first and reply.count("## ") == 1
+        assert reply.splitlines()[1] == "成功 1/1 · 待处理 0"
+        assert f"（UUID：{tid}）" in reply and "<qqbot-cmd-input" in reply
+        assert (await post(target, reply, plugin_id="maa_remote"))["ok"]
+        assert adapter._api_request.await_args.args[2]["markdown"]["content"] == reply
         adapter._markdown_support = False
+        assert await maa_remote._handle("result start --uuid", source=event.source) == raw
         plain = await maa_remote._handle("", source=event.source)
         assert "<qqbot" not in plain and "/maa status" in plain
         assert (await adapter.send(chat, plain)).success
         body = adapter._api_request.await_args.args[2]
         assert body["msg_type"] == 0 and "/maa status" in body["content"]
-    print("PASS: QQ C2C menu, simulated tap -> /maa status, Markdown receipt and plain fallback (mock API)")
+    print("PASS: QQ C2C menu, simulated tap, results and batch headings, Markdown post and plain fallback (mock API)")
 
 
 if __name__ == "__main__":

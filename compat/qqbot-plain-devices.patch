@@ -1,0 +1,29 @@
+--- a/qqbot/adapter.py
++++ b/qqbot/adapter.py
+@@ -1663,5 +1663,25 @@
+     def format_message(self, content: str) -> str:
+         """Pass markdown through when supported, else strip it (as BlueBubbles/SMS do)."""
+-        return content if self._markdown_support else strip_markdown(content)
++        if self._markdown_support:
++            return content
++        if "_" not in content:
++            return strip_markdown(content)
++
++        # MAA aliases are literal identifiers. Shield only these fields while
++        # the standard formatter processes the rest of the message.
++        devices = re.compile(
++            r"^(?:🖥️ (?:已配置设备|当前设备)|✅ 已重命名设备)：[\w、（）-]+$"
++            r"|^[🖥✅❌🛑⌛⏳📥⚠🧹📸💓📋]️? (?:MAA 状态|启动批次|MAA 任务[^_\n\[]{1,32}"
++            r"|已添加 \d+ 项任务|已清除 \d+ 项待领取任务|正在确认停止状态|未启动"
++            r"|已提交(?:心跳|停止任务|截图)请求|(?:一键长草|基建|开始唤醒|刷理智|公招"
++            r"|信用|领取奖励|肉鸽|生息演算|心跳|停止任务|截图)(?:仍在等待处理)?)"
++            r" \[[\w-]{1,24}\](?!\()",
++            re.MULTILINE,
++        )
++        marker = "\ue000"
++        while marker in content:
++            marker += "\ue001"
++        protected = devices.sub(lambda m: m[0].replace("_", marker), content)
++        return strip_markdown(protected).replace(marker, "_")
+
+     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:

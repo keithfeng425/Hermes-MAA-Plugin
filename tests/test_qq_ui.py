@@ -161,12 +161,14 @@ class Conversations(unittest.TestCase):
             self.assertIn(lookup, drafts(ack))
             self.flow.report(shot["id"], payload=base64.b64encode(PNG).decode())
             result = self.send("/maa result " + alias)
+            self.assertTrue(result.startswith("## ✅ 截图\n"))
             self.assertIn(lookup, drafts(result))
             self.assertEqual(result.count("MEDIA:"), 1)
             self.assertTrue(result.splitlines()[-1].startswith('MEDIA:"'))
             self.assertEqual([], self.flow.poll())
         self.flow.now += 86401
         expired = self.send(lookup)
+        self.assertTrue(expired.startswith("## ⌛ 截图\n"))
         self.assertIn("过期", expired)
         self.assertNotIn("MEDIA:", expired)
         self.assertIn("/maa ss", taps(expired))
@@ -178,7 +180,7 @@ class Conversations(unittest.TestCase):
         result = self.send("/maa result start")
         self.assertIn("/maa heartbeat", taps(result))
         self.assertTrue(all(cmd.startswith("/maa result ") for cmd in drafts(result)))
-        self.assertIn("未启动", self.send("/maa start base"))
+        self.assertTrue(self.send("/maa start base").startswith("## 启动请求\n⚠️ 未启动"))
         self.assertIn("/maa result " + task["id"], drafts(result))
 
     def test_stop_and_heartbeat_receipts_only_query_original_id(self):
@@ -208,12 +210,14 @@ class Conversations(unittest.TestCase):
                   patch.object(maa_remote, "_deliver", AsyncMock()) as sent):
                 await maa_remote._notify(None, self.flow.cfg, ids, identity=IDENTITY, interactive=True)
                 summary = sent.await_args.args[2]
+                self.assertTrue(summary.startswith("## ❌ MAA 任务执行失败\n• "))
                 self.assertIn("/maa result batch " + ids[0], drafts(summary))
                 self.assertIn("/maa result " + ids[1], drafts(summary))
                 self.assertIn("/maa ss", taps(summary))
                 await maa_remote._follow_up(None, self.flow.cfg, IDENTITY, beat["id"], "heartbeat",
                                             False, maa_remote.time.monotonic()+5, interactive=True)
                 self.assertIn("/maa result " + beat["id"], drafts(sent.await_args.args[2]))
+                self.assertTrue(sent.await_args.args[2].startswith("## ✅ 心跳\n"))
                 self.assertEqual(sent.await_count, 2)
         asyncio.run(check())
 
@@ -251,6 +255,7 @@ class Conversations(unittest.TestCase):
                 await maa_remote._notify(None, cfg, ids, identity=IDENTITY, interactive=True, auto_capture=True)
                 self.assertEqual(sent.await_count, 2)
                 self.assertEqual(len(shots), 1)
+                self.assertTrue(sent.await_args.args[2].startswith("## 截图送达待确认\n" + maa_remote._IMAGE_HINT))
                 self.assertIn("/maa result " + shots[0], drafts(sent.await_args.args[2]))
                 send.assert_awaited_once()
 
@@ -290,6 +295,8 @@ class Conversations(unittest.TestCase):
         capture.assert_not_awaited()
         sent.assert_awaited_once()
         for text in (sent.await_args.args[2], self.send("/maa result start")):
+            self.assertTrue(text.startswith("## "))
+            self.assertEqual(text.count("## "), 1)
             self.assertIn("可能自然完成或提前停止", text)
             self.assertIn("/maa result batch " + ids[0], drafts(text))
             self.assertIn("/maa result " + ids[1], drafts(text))
@@ -315,6 +322,7 @@ class Conversations(unittest.TestCase):
         self.assertEqual(read.args[1], query)
         self.assertIn("/maa " + query, drafts(ack))
         self.assertIn("未重复提交", ack)
+        self.assertTrue(ack.startswith("## 已按原批次确认入队，未重复提交。\n📋 启动批次"))
         self.assertNotIn("信用", self.send("/maa " + query))
         self.assertEqual(["LinkStart-Mall"], [row["type"] for row in self.flow.poll()])
 
@@ -327,6 +335,7 @@ class Conversations(unittest.TestCase):
         self.assertEqual(read1.args[1], query)
         self.assertEqual(read1, read2)
         self.assertIn("勿直接重发", ack)
+        self.assertTrue(ack.startswith("## 启动结果未确认\n⚠️ "))
         self.assertEqual(drafts(ack), ["/maa " + query])
         self.assertIn("/maa status", taps(ack))
         self.assertNotIn("/maa result start", taps(ack))
@@ -353,7 +362,7 @@ class Conversations(unittest.TestCase):
                                           interactive=True, auto_capture=True))
         self.assertEqual([call.args[1] for call in calls.call_args_list], ["result batch " + ids[0], "ss"])
         self.assertEqual(sent.await_count, 2)
-        self.assertEqual(sent.await_args.args[2], maa_remote._IMAGE_HINT)
+        self.assertEqual(sent.await_args.args[2], "## 截图送达待确认\n" + maa_remote._IMAGE_HINT)
         target.adapter.send_image_file.assert_not_awaited()
         shot, = self.flow.poll()
         self.assertEqual(shot["type"], "CaptureImageNow")

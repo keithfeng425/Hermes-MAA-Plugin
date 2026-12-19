@@ -165,19 +165,19 @@ def _cache_image(image):
         fp.write(raw)
     return out
 
-def _render(data, identity):
+def _render(data, identity, *, interactive=False):
     image=data.get("image")
     if not image:
         return data["text"]
     try:
         out=_cache_image(image)
     except OSError:
-        return "⚠️ 无法保存截图，请检查缓存目录权限和磁盘空间，再用 /maa result ss 获取。"
+        return qq_ui.notice("截图保存失败", "⚠️ 无法保存截图，请检查缓存目录权限和磁盘空间，再用 /maa result ss 获取。", interactive)
     except (ValueError, KeyError, TypeError):
-        return "⚠️ 截图数据无效，请用 /maa ss 重新截图。"
+        return qq_ui.notice("截图读取失败", "⚠️ 截图数据无效，请用 /maa ss 重新截图。", interactive)
     if identity not in _operators(_settings()):
         out.unlink(missing_ok=True)
-        return _REVOKED
+        return qq_ui.notice("访问受限", _REVOKED, interactive)
     return data["text"] + f'\nMEDIA:"{out.as_posix()}"'
 
 async def _send_image(target, image, identity):
@@ -259,13 +259,14 @@ async def _deliver(ctx, identity, message):
 async def _follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline, *, interactive=False):
     try:
         reply = await _wait_result(cfg, tid, key=="ss", show_uuid, deadline)
+        if reply:
+            text = qq_ui.present(reply, key, show_uuid, interactive=interactive)
     except (ValueError, KeyError, TypeError, AttributeError):
         reply = None
     if not reply:
-        hint = f"⚠️ 暂时无法确认结果，请用 /maa result {key} 查看。"
+        hint = qq_ui.notice("结果待确认", f"⚠️ 暂时无法确认结果，请用 /maa result {key} 查看。", interactive)
         await _deliver(ctx, identity, qq_ui.for_task(hint, tid, key) if interactive else hint)
         return
-    text = qq_ui.decorate(reply, key, show_uuid) if interactive else reply["text"]
     target = await _deliver(ctx, identity, text)
     if target and reply.get("image"):
         try:
@@ -273,7 +274,8 @@ async def _follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline, *, inter
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, asyncio.TimeoutError):
             pass
-        await _deliver(ctx, identity, qq_ui.for_task(_IMAGE_HINT, tid, "ss") if interactive else _IMAGE_HINT)
+        hint = qq_ui.notice("截图送达待确认", _IMAGE_HINT, interactive)
+        await _deliver(ctx, identity, qq_ui.for_task(hint, tid, "ss") if interactive else hint)
 
 
 def _track(coro, reply_key=None):
@@ -343,17 +345,16 @@ async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=Fals
         item = done.setdefault(tid, {"name":"任务"})
         if item.get("state") in (None, "QUEUED", "RUNNING"):
             item.update(state="UNKNOWN", detail="暂时无法查到最终回报")
-    text = _receipt(ids, done, show_uuid)
-    if interactive:
-        items = [dict(done[tid], id=tid) for tid in ids]
-        text = qq_ui.decorate({"text":text, "tasks":items}, "result", show_uuid)
+    items = [dict(done[tid], id=tid) for tid in ids]
+    text = qq_ui.present({"text":_receipt(ids, done, show_uuid), "tasks":items},
+                         "result", show_uuid, interactive=interactive)
     target = await _deliver(ctx, identity, text)
     if not target:
         return
     states = [done[tid]["state"] for tid in ids]
     finished = [tid for tid in ids if done[tid]["state"] in ("SUCCESS","FAILED")]
     if auto_capture and finished and not {"TIMEOUT","UNKNOWN","STOP_OVERLAP"}.intersection(states):
-        hint = _IMAGE_HINT
+        hint = qq_ui.notice("截图送达待确认", _IMAGE_HINT, interactive)
         try:
             if await _capture_and_send(cfg, target, finished[-1], identity):
                 return
@@ -369,7 +370,7 @@ async def _launch(cfg, args):
     batch_id = str(uuid.uuid4())
     try:
         reply = await asyncio.to_thread(_rpc, cfg, args, batch_id=batch_id)
-        if not isinstance(reply.get("text"), str):
+        if not isinstance(reply.get("text"), str) or not reply["text"].strip():
             raise ValueError("missing launch response")
         return reply
     except (ConfigError, HTTPError):
@@ -401,20 +402,30 @@ async def _launch(cfg, args):
 
 
 async def _handle(raw_args, *, platform="", source=None, ctx=None):
+    identity = _from_source(source)
+    caller_platform = getattr(platform, "value", platform)
+    cfg = {}
+
+    def early_notice(title, body):
+        # Before authorization, only style a diagnostic in a confirmed QQ DM.
+        # Never attach command links to configuration or permission errors.
+        qq_dm = identity is not None and identity[0] == "qqbot" and caller_platform in ("", None, "qqbot")
+        return qq_ui.notice(title, body, qq_dm and isinstance(cfg, dict) and _interactive(cfg, source))
+
     try:
         cfg = _settings()
-        identity = _from_source(source)
-        caller_platform = getattr(platform, "value", platform)
         if (identity not in _operators(cfg)
                 or (caller_platform and caller_platform != identity[0])):
-            return _REVOKED
+            return early_notice("访问受限", _REVOKED)
         if "control_token" not in cfg:
             raise ConfigError("missing control token")
     except FileNotFoundError:
-        return "⚠️ 找不到 settings.local.json，请检查当前 Hermes Profile 的插件目录。"
+        return early_notice("插件配置缺失", "⚠️ 找不到 settings.local.json，请检查当前 Hermes Profile 的插件目录。")
     except (OSError, TypeError, ValueError, KeyError):
-        return "MAA 插件配置无效，请检查 settings.local.json 的格式和账号名单。"
+        return early_notice("插件配置错误", "MAA 插件配置无效，请检查 settings.local.json 的格式和账号名单。")
 
+    if not isinstance(raw_args, str):
+        return qq_ui.menu("help", _interactive(cfg, source))
     bits = raw_args.split()
     action = bits[0].casefold() if bits else ""
     interactive = _interactive(cfg, source)
@@ -423,8 +434,7 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
     requested_uuid = "--uuid" in raw_args.casefold().split()
 
     def present(reply):
-        if interactive:
-            reply["text"] = qq_ui.decorate(reply, action, requested_uuid)
+        reply["text"] = qq_ui.present(reply, action, requested_uuid, interactive=interactive)
         return reply["text"]
 
     can_post = callable(getattr(ctx, "apost_message", None))
@@ -449,10 +459,10 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
             start = time.monotonic()
             reply = await _wait_result(cfg, tid, key=="ss", show_uuid, start+4, fast=True)
             if identity not in _operators(_settings()):
-                return _REVOKED
+                return qq_ui.notice("访问受限", _REVOKED, interactive)
             if reply:
                 present(reply)
-                return await asyncio.to_thread(_render, reply, identity)
+                return await asyncio.to_thread(_render, reply, identity, interactive=interactive)
             if can_post:
                 # Allow 60 s each for stop, first beat and recheck, plus the
                 # scheduling window (15 s) and a final polling margin.
@@ -473,19 +483,20 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
                 data["text"] = data["text"].replace("，结束后会发回执，结果明确时附截图", "")
         present(data)
         if action == "result":
-            return await asyncio.to_thread(_render, data, identity)
+            return await asyncio.to_thread(_render, data, identity, interactive=interactive)
         return data["text"]
     except HTTPError as error:
         hints = {400:"请检查命令格式和长度（最多 160 字符）。",
                  403:"桥接认证失败，请在本机核对两端的 control_token。",
                  503:"桥接状态库暂不可用，请稍后用 /maa status 查询。"}
-        return f"⚠️ MAA 桥接 HTTP {error.code}。" + hints.get(error.code,"请检查桥接服务并用 /maa status 复查。")
+        message = f"⚠️ MAA 桥接 HTTP {error.code}。" + hints.get(error.code,"请检查桥接服务并用 /maa status 复查。")
+        return qq_ui.notice("桥接请求失败", message, interactive)
     except ConfigError:
-        return "MAA 插件配置无效，请检查 settings.local.json 的 bridge_url 和 control_token。"
+        return qq_ui.notice("插件配置错误", "MAA 插件配置无效，请检查 settings.local.json 的 bridge_url 和 control_token。", interactive)
     except (URLError, TimeoutError, OSError, HTTPException):
-        return "⚠️ 未收到本机桥接响应。请检查服务和端口，用 /maa status 或 /maa result 确认后再重试。"
+        return qq_ui.notice("桥接未响应", "⚠️ 未收到本机桥接响应。请检查服务和端口，用 /maa status 或 /maa result 确认后再重试。", interactive)
     except (TypeError, ValueError, KeyError, AttributeError):
-        return "⚠️ 无法读取桥接结果，请检查插件和桥接版本，用 /maa status 复查。"
+        return qq_ui.notice("桥接结果异常", "⚠️ 无法读取桥接结果，请检查插件和桥接版本，用 /maa status 复查。", interactive)
 
 def register(ctx):
     options = {}
