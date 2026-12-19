@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 
 import maa_remote
 import test_bridge
-from bridge import Bridge, DeviceRouter
+from bridge import Bridge, DeviceRouter, Problem, RECHECK_DELAY, RECHECK_WINDOW
 from test_bridge import OWNER
 from test_v020 import PNG, IDENTITY
 
@@ -194,15 +194,254 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("执行失败", self.cmd("result stop")["text"])
         self.assertEqual([], self.poll())
 
+    def busy_stop(self, current):
+        stop = self.cmd("stop")["ids"][0]
+        self.poll()
+        self.report(stop)
+        first, = self.poll()
+        self.report(first["id"], payload=current)
+        return stop
+
+    def test_busy_stop_auto_rechecks_once_across_restart(self):
+        job = self.cmd("start 领取奖励")["ids"][0]
+        self.poll()
+        stop = self.busy_stop(job)
+        self.assertIn("自动复查", self.cmd("result stop")["text"])
+        self.assertIn("自动复查", self.cmd("status")["text"])
+        self.assertNotIn("/maa stop 请求停止", self.cmd("status")["text"])
+        self.assertFalse(self.cmd("result stop")["terminal"])
+        self.assertEqual(self.cmd("stop")["waiting_id"], stop)
+        self.now += RECHECK_DELAY - 0.1
+        self.assertEqual([], self.poll())
+        self.report(job)
+        self.assertNotIn("ids", self.cmd("start base"))
+        self.now += 0.1
+        self.bridge = self.open()
+        self.cmd("status")
+        self.cmd("result stop")
+        with self.bridge.tx() as db:
+            self.assertEqual(1, db.execute("SELECT count(*) FROM tasks WHERE parent=?", (stop,)).fetchone()[0])
+        check, = self.poll()
+        self.assertEqual("HeartBeat", check["type"])
+        self.assertEqual([check], self.poll())
+        self.assertEqual(check["id"], self.cmd("heartbeat")["waiting_id"])
+        self.report(check["id"], payload="")
+        self.assertIn("确认空闲", self.cmd("result "+stop)["text"])
+        self.assertEqual([], self.poll())
+        self.assertIn("ids", self.cmd("start base"))
+        self.assertEqual("STOP_OVERLAP", self.cmd("result "+job)["task"]["state"])
+
+    def test_recheck_busy_invalid_failed_or_missing_stays_blocked(self):
+        for outcome in ("busy","invalid","failed","missing","offline"):
+            with self.subTest(outcome=outcome):
+                current = str(uuid.uuid4())
+                self.busy_stop(current)
+                if outcome == "offline":
+                    self.now += RECHECK_WINDOW
+                else:
+                    self.now += RECHECK_DELAY
+                    second, = self.poll()
+                    if outcome == "busy":
+                        self.report(second["id"], payload=current)
+                    elif outcome == "invalid":
+                        self.report(second["id"], payload="invalid")
+                    elif outcome == "failed":
+                        self.report(second["id"], "FAILED")
+                    else:
+                        self.now += 60
+                        self.report(second["id"], payload="")
+                self.now += RECHECK_DELAY
+                self.assertEqual([], self.poll())
+                result = self.cmd("result stop")
+                self.assertTrue(result["terminal"])
+                self.assertEqual("UNKNOWN", result["task"]["state"])
+                self.assertIn("/maa heartbeat", result["text"])
+                self.assertNotIn("ids", self.cmd("linkstart"))
+                self.beat("")
+                self.assertIn("确认空闲", self.cmd("result stop")["text"])
+
+    def test_bad_first_check_never_triggers_recheck(self):
+        for payload in ({}, {"payload":"busy"}):
+            stop = self.cmd("stop")["ids"][0]
+            self.poll()
+            self.report(stop)
+            first, = self.poll()
+            self.report(first["id"], **payload)
+            self.now += RECHECK_DELAY
+            self.assertEqual([], self.poll())
+            self.assertTrue(self.cmd("result stop")["terminal"])
+            self.assertNotIn("ids", self.cmd("linkstart"))
+            self.beat("")
+
+    def test_retry_never_masks_previous_stop_guard(self):
+        for retry in ("unclaimed","failed","offered","success"):
+            with self.subTest(retry=retry):
+                job = self.cmd("start base")["ids"][0]
+                self.poll()
+                first = self.busy_stop(job)
+                self.report(job)
+                self.now += RECHECK_DELAY
+                check, = self.poll()
+                self.report(check["id"], payload=job)
+                second = self.cmd("stop")["ids"][0]
+                if retry != "unclaimed":
+                    self.poll()
+                if retry == "failed":
+                    self.report(second, "FAILED")
+                if retry == "success":
+                    self.report(second)
+                    check, = self.poll()
+                    self.report(check["id"], payload=job)
+                self.now += 61
+                self.bridge = self.open()
+                self.assertIn("尚未确认停止", self.cmd("status")["text"])
+                self.assertNotIn("ids", self.cmd("linkstart"))
+                self.beat("")
+                self.assertIn("确认空闲", self.cmd("result "+first)["text"])
+                if retry == "success":
+                    self.assertIn("确认空闲", self.cmd("result "+second)["text"])
+                self.assertIn("ids", self.cmd("linkstart"))
+                self.cmd("clear")
+
+    def test_expired_offered_stop_guard_survives_failed_retry_and_stale_beat(self):
+        first = self.cmd("stop")["ids"][0]
+        self.poll()
+        self.now += 59
+        stale = self.cmd("heartbeat")["ids"][0]
+        self.poll()
+        self.now += 1
+        retry = self.cmd("stop")["ids"][0]
+        self.poll()
+        self.report(retry, "FAILED")
+        self.report(stale, payload="")
+        self.assertNotIn("ids", self.cmd("start base"))
+        self.beat("")
+        self.report(first)  # Late acknowledgement must not start a new check.
+        self.assertEqual([], self.poll())
+        self.assertIn("ids", self.cmd("start base"))
+
+    def test_natural_finish_and_overlap_are_per_item_even_with_equal_timestamps(self):
+        a,b,c,d = self.cmd("start base,mission,mall,wakeup")["ids"]
+        self.poll()
+        self.report(a)
+        stop = self.cmd("stop")["ids"][0]
+        self.report(b)  # Queued stop has not been offered yet.
+        self.poll()
+        self.report(c)  # Offered stop, before stop acknowledgement.
+        self.report(stop)
+        self.report(d, "FAILED")
+        first, = self.poll()
+        self.report(first["id"], payload="")
+        self.bridge = self.open()
+        batch = self.cmd("result batch "+b)
+        self.assertEqual(["SUCCESS","SUCCESS","STOP_OVERLAP","FAILED"],
+                         [r["state"] for r in batch["tasks"]])
+        self.assertEqual("SUCCESS", batch["tasks"][2]["reported_state"])
+        self.assertTrue(batch["terminal"])
+        self.assertIn("成功 2/4", batch["text"])
+        self.assertIn("成功 2/4", self.cmd("status")["text"])
+        self.assertIn("自然完成", self.cmd("result "+c)["text"])
+        self.assertNotIn("已完成", self.cmd("result "+c)["text"])
+        self.assertNotIn("ids", self.bridge.capture_after(c))
+
+    def test_late_success_after_idle_preserves_overlap_and_new_job(self):
+        old = self.cmd("linkstart")["ids"][0]
+        self.poll()
+        self.busy_stop(old)
+        self.beat("")  # Manual check takes over before the timer.
+        self.assertEqual("UNKNOWN", self.cmd("result "+old)["task"]["state"])
+        new = self.cmd("start base")["ids"][0]
+        self.now += 901
+        self.report(old)
+        self.assertEqual("STOP_OVERLAP", self.cmd("result "+old)["task"]["state"])
+        self.assertEqual("TIMEOUT", self.cmd("result "+new)["task"]["state"])
+        self.assertEqual([], self.poll())
+
+    def test_failed_or_unclaimed_stop_does_not_change_normal_success(self):
+        for offered in (True, False):
+            job = self.cmd("start base")["ids"][0]
+            self.poll()
+            stop = self.cmd("stop")["ids"][0]
+            if offered:
+                self.poll()
+                self.report(stop,"FAILED")
+            else:
+                self.now += 60
+            self.report(job)
+            self.assertEqual("SUCCESS", self.cmd("result "+job)["task"]["state"])
+
+    def test_one_late_stop_failure_cannot_erase_second_overlap(self):
+        job = self.cmd("linkstart")["ids"][0]
+        self.poll()
+        first = self.cmd("stop")["ids"][0]
+        self.poll()
+        self.now += 60
+        self.busy_stop(job)
+        self.report(job)
+        self.report(first, "FAILED")
+        self.assertEqual("STOP_OVERLAP", self.cmd("result "+job)["task"]["state"])
+
+    def test_upgrade_backfills_only_evidenced_overlap_once(self):
+        # Construct a pre-upgrade database with no overlap table.
+        with self.bridge.tx() as db:
+            db.execute("DROP TABLE stop_overlaps")
+            for job,reported in (("natural",4),("tie",5),("uncertain",6),("legacy",None)):
+                db.execute("""INSERT INTO tasks(id,batch_id,type,created,offered,expires,reported,result)
+                              VALUES(?,?,'LinkStart',1,2,901,?,'SUCCESS')""", (job,job,reported))
+            db.execute("""INSERT INTO tasks(id,type,created,offered,expires,reported,result)
+                          VALUES('stop','StopTask',3,5,63,6,'SUCCESS')""")
+        self.bridge = self.open()
+        self.bridge = self.open()
+        with self.bridge.tx() as db:
+            rows = db.execute("SELECT job_id FROM stop_overlaps").fetchall()
+            self.assertEqual(["uncertain"], [row[0] for row in rows])
+            self.assertEqual(5, db.execute("SELECT count(*) FROM tasks WHERE result='SUCCESS'").fetchone()[0])
+
+    def test_replay_is_bound_to_original_device_after_switch(self):
+        router = DeviceRouter(self.root/"cfg", dict(device="sim",device_token="D"*40,
+            control_token="C"*40,devices={"备用":dict(device="other",device_token="E"*40)}))
+        def cmd(args, **kw):
+            return router.request("/control/command","Bearer "+"C"*40,dict(args=args, **kw))
+        key = str(uuid.uuid4())
+        ids = cmd("start mission", batch_id=key)["ids"]
+        cmd("switch 备用")
+        self.assertEqual(ids, cmd("start mission", batch_id=key)["ids"])
+        self.assertIn("主设备", cmd("result batch "+key)["text"])
+        self.assertEqual([], router.request("/maa/getTask",None,dict(device="other",user="E"*40))["tasks"])
+
+    def test_client_batch_id_replay_after_completion_and_restart(self):
+        key = str(uuid.uuid4())
+        body = dict(args="start base,mission --uuid", batch_id=key)
+        ids = self.bridge.command(body)["ids"]
+        self.assertEqual(key, ids[0])
+        self.poll()
+        for tid in ids:
+            self.report(tid)
+        self.bridge = self.open()
+        replay = self.bridge.command(dict(body, args="start 基建,领取奖励"))
+        self.assertEqual(ids, replay["ids"])
+        self.assertIn("成功 2/2", replay["text"])
+        self.assertEqual([], self.poll())
+        for changes, code in ((dict(args="linkstart"),409), (dict(batch_id=ids[1]),409),
+                              (dict(batch_id="invalid"),400)):
+            with self.assertRaises(Problem) as exc:
+                self.bridge.command(dict(body, **changes))
+            self.assertEqual(code, exc.exception.code)
+
     def test_stop_check_stays_on_original_device_after_switch(self):
         router = DeviceRouter(self.root/"cfg", dict(device="sim",device_token="D"*40,
             control_token="C"*40,devices={"备用":dict(device="other",device_token="E"*40)}))
         def cmd(args):
             return router.request("/control/command","Bearer "+"C"*40,dict(args=args))
+        router.by_id["sim"].clock = lambda: self.now
         tid = cmd("stop")["ids"][0]
         router.request("/maa/getTask",None,self.device)
         cmd("switch 备用")
         router.request("/maa/reportStatus",None,dict(self.device,task=tid,status="SUCCESS"))
+        self.assertEqual([], router.request("/maa/getTask",None,dict(device="other",user="E"*40))["tasks"])
+        beat, = router.request("/maa/getTask",None,self.device)["tasks"]
+        router.request("/maa/reportStatus",None,dict(self.device,task=beat["id"],status="SUCCESS",payload=str(uuid.uuid4())))
+        self.now += RECHECK_DELAY
         self.assertEqual([], router.request("/maa/getTask",None,dict(device="other",user="E"*40))["tasks"])
         beat, = router.request("/maa/getTask",None,self.device)["tasks"]
         router.request("/maa/reportStatus",None,dict(self.device,task=beat["id"],status="SUCCESS",payload=""))
@@ -316,6 +555,135 @@ class ChatFeedback(unittest.IsolatedAsyncioTestCase):
         self.assertIn("基建：已完成", summary.args[2])
         self.assertNotIn("信用", summary.args[2])
         self.assertIn("result ss", warning.args[2])
+
+    async def test_overlap_receipt_mixed_batch_skips_capture(self):
+        ids = self.flow.bridge.command({"args":"start base,mission"})["ids"]
+        self.flow.poll()
+        self.flow.report(ids[0])
+        stop = self.flow.bridge.command({"args":"stop"})["ids"][0]
+        self.flow.poll()
+        self.flow.report(stop)
+        await self.respond(payload=ids[1])
+        self.flow.report(ids[1])
+        with (patch.object(maa_remote.asyncio,"sleep",AsyncMock()),
+              patch.object(maa_remote,"_capture_and_send",AsyncMock()) as capture):
+            await maa_remote._notify(self.ctx,self.flow.cfg,ids,True,identity=IDENTITY,auto_capture=True)
+        self.post.assert_awaited_once()
+        text = self.post.await_args.args[2]
+        self.assertIn("基建：已完成", text)
+        self.assertNotIn("MAA 任务已完成", text)
+        self.assertNotIn("领取奖励：已完成", text)
+        self.assertIn("可能自然完成或提前停止", text)
+        self.assertIn(ids[1], text)
+        self.assertIn("/maa ss", text)
+        capture.assert_not_awaited()
+
+    async def test_stop_background_recheck_follows_busy_to_idle(self):
+        current = str(uuid.uuid4())
+        with patch.object(maa_remote,"_FAST_POLLS",0):
+            ack = await self.cmd("stop --uuid")
+        watcher, = maa_remote._watchers
+        self.assertIn("result stop", ack)
+        await self.respond()
+        await self.respond(payload=current)
+        self.assertIn("自动复查", await self.cmd("result stop"))
+        self.assertIn("无需重复提交", await self.cmd("stop"))
+        self.flow.now += RECHECK_DELAY
+        self.assertEqual("HeartBeat", await self.respond(payload=""))
+        await asyncio.wait_for(watcher, 5)
+        self.post.assert_awaited_once()
+        self.assertEqual(IDENTITY, self.post.await_args.args[1])
+        self.assertIn("确认空闲", self.post.await_args.args[2])
+        self.assertFalse(maa_remote._pending_replies)
+
+    async def test_lost_launch_ack_recovers_only_original_batch_and_receipt(self):
+        rpc = maa_remote._rpc
+        writes = []
+        def lose_ack(cfg, args, *pos, **kw):
+            result = rpc(cfg,args,*pos,**kw)
+            if args.startswith("start "):
+                writes.append(result["ids"])
+                self.flow.poll()
+                for tid in result["ids"]:
+                    self.flow.report(tid)
+                rpc(cfg,"start mall")  # A newer batch before transport recovery.
+                raise TimeoutError()
+            return result
+        with (patch.object(maa_remote, "_rpc", side_effect=lose_ack),
+              patch.object(maa_remote.asyncio, "sleep", AsyncMock()),
+              patch.object(maa_remote, "_capture_and_send", AsyncMock(return_value=True)) as capture):
+            ack = await self.cmd("start base,mission --uuid")
+            watcher, = maa_remote._watchers
+            await watcher
+        ids, = writes
+        self.assertIn("未重复提交", ack)
+        self.assertIn("成功 2/2", ack)
+        self.post.assert_awaited_once()
+        receipt = self.post.await_args.args[2]
+        for tid in ids:
+            self.assertIn(tid, ack)
+            self.assertIn(tid, receipt)
+        self.assertNotIn("信用", receipt)
+        self.assertEqual(ids[1], capture.await_args.args[2])
+        self.assertEqual(["LinkStart-Mall"], [r["type"] for r in self.flow.poll()])
+
+    async def test_concurrent_identical_launch_requests_share_one_batch(self):
+        key = str(uuid.uuid4())
+        results = await asyncio.gather(*(asyncio.to_thread(
+            maa_remote._rpc,self.flow.cfg,"start base,mission",batch_id=key) for _ in range(4)))
+        ids = results[0]["ids"]
+        self.assertEqual(ids[0], key)
+        self.assertTrue(all(r["ids"] == ids for r in results))
+        self.assertEqual(ids, [r["id"] for r in self.flow.poll()])
+
+    async def test_malformed_ack_and_transient_lookup_failure_recover_without_writes(self):
+        rpc = maa_remote._rpc
+        calls = []
+        def fail_once(cfg, args, *pos, **kw):
+            calls.append(args)
+            if len(calls) == 1:
+                rpc(cfg,args,*pos,**kw)
+                return {}
+            if len(calls) == 2:
+                error = HTTPError("",503,"",{},None)
+                error.close()  # Mirror _rpc, which closes the HTTP response before raising.
+                raise error
+            return rpc(cfg,args,*pos,**kw)
+        with (patch.object(maa_remote,"_rpc",side_effect=fail_once),
+              patch.object(maa_remote.asyncio,"sleep",AsyncMock())):
+            ack = await maa_remote._handle("linkstart",source=OWNER)
+        task, = self.flow.poll()
+        self.assertIn("确认入队", ack)
+        self.assertNotIn(task["id"], ack)
+        self.assertEqual(["linkstart"]+["result batch "+task["id"]]*2, calls)
+        self.assertFalse(maa_remote._watchers)
+
+    async def test_unknown_launch_never_reposts_or_attaches_to_latest(self):
+        rpc = maa_remote._rpc
+        rpc(self.flow.cfg,"start mall")
+        def lose_request(cfg, args, *pos, **kw):
+            if args.startswith("result "):
+                return rpc(cfg,args,*pos,**kw)
+            raise TimeoutError()
+        with (patch.object(maa_remote,"_rpc", side_effect=lose_request) as calls,
+              patch.object(maa_remote.asyncio,"sleep", AsyncMock())):
+            result = await self.cmd("linkstart --uuid")
+        write, read1, read2 = calls.call_args_list
+        key = write.kwargs["batch_id"]
+        self.assertEqual("result batch "+key+" --uuid", read1.args[1])
+        self.assertEqual(read1, read2)
+        self.assertIn("勿直接重发", result)
+        self.assertIn(key, result)
+        self.assertFalse(maa_remote._watchers)
+
+    async def test_real_sqlite_lock_returns_503_without_delayed_enqueue(self):
+        with self.flow.bridge.tx():
+            ack = await self.cmd("start mission")
+            self.assertIn("503", ack)
+        self.assertEqual([], self.flow.poll())
+        self.assertFalse(maa_remote._watchers)
+        retry = self.flow.bridge.command({"args":"start mission"})
+        self.assertEqual(retry["ids"], [r["id"] for r in self.flow.poll()])
 
     async def test_timeout_receipt_does_not_trigger_capture(self):
         data = await asyncio.to_thread(self.flow.bridge.command, {"args":"start base"})

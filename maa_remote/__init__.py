@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import re
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
@@ -18,13 +19,15 @@ class NoRedirect(HTTPRedirectHandler):
 class ConfigError(ValueError):
     pass
 
-def _rpc(cfg, args, want_image=False, *, capture_after=None):
+def _rpc(cfg, args, want_image=False, *, capture_after=None, batch_id=None):
     url = cfg.get("bridge_url", "http://127.0.0.1:2829")
     token = cfg["control_token"]
     if (not isinstance(url, str) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/?", url)
         or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
         raise ConfigError("invalid local configuration")
     payload={"args":args,"want_image":want_image}
+    if batch_id is not None:
+        payload["batch_id"]=batch_id
     if capture_after is not None:
         payload["capture_after"]=capture_after
     request = Request(url.rstrip("/") + "/control/command",
@@ -193,7 +196,7 @@ async def _wait_result(cfg, tid, image, show_uuid, deadline, *, fast=False):
         attempts += 1
         try:
             reply = await asyncio.to_thread(_rpc, cfg, query, image)
-        except (TimeoutError, OSError):
+        except (TimeoutError, OSError, HTTPException):
             continue
         if reply.get("terminal"):
             if reply.get("image") and reply["image"].get("task") != tid:
@@ -259,7 +262,9 @@ def _track(coro, reply_key=None):
 
 def _receipt(ids, done, show_uuid):
     states=[done[tid]["state"] for tid in ids]
-    if all(state=="SUCCESS" for state in states):
+    if "STOP_OVERLAP" in states:
+        title="⚠️ MAA 任务结果 · 完成情况未确认"
+    elif all(state=="SUCCESS" for state in states):
         title="✅ MAA 任务已完成"
     elif all(state=="CANCELLED" for state in states):
         title="🛑 MAA 任务已取消"
@@ -277,6 +282,8 @@ def _receipt(ids, done, show_uuid):
         item=done[tid]
         extra=f"（UUID：{tid}）" if show_uuid else ""
         lines.append(f"• {item['name']}：{item['detail']}{extra}")
+    if "STOP_OVERLAP" in states:
+        lines.append("请查看 MAA 本机记录或用 /maa ss 核对，空闲心跳只能确认当前状态。")
     if "TIMEOUT" in states or "UNKNOWN" in states:
         if all("未领取" in item["detail"] for item in done.values()):
             lines.append("用 /maa status 检查连接，恢复轮询后可重新提交未领取项。")
@@ -302,7 +309,7 @@ async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=Fals
             done = snapshot
             if data["terminal"]:
                 break
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+        except (OSError, HTTPException, ValueError, KeyError, RuntimeError, TypeError):
             continue
     for tid in ids:
         item = done.setdefault(tid, {"name":"任务"})
@@ -313,7 +320,7 @@ async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=Fals
         return
     states = [done[tid]["state"] for tid in ids]
     finished = [tid for tid in ids if done[tid]["state"] in ("SUCCESS","FAILED")]
-    if auto_capture and finished and not {"TIMEOUT","UNKNOWN"}.intersection(states):
+    if auto_capture and finished and not {"TIMEOUT","UNKNOWN","STOP_OVERLAP"}.intersection(states):
         try:
             if await _capture_and_send(cfg, target, finished[-1], identity):
                 return
@@ -321,6 +328,40 @@ async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=Fals
             pass
         if callable(getattr(target.adapter, "send_image_file", None)):
             await _deliver(ctx, identity, _IMAGE_HINT)
+
+async def _launch(cfg, args):
+    batch_id = str(uuid.uuid4())
+    try:
+        reply = await asyncio.to_thread(_rpc, cfg, args, batch_id=batch_id)
+        if not isinstance(reply.get("text"), str):
+            raise ValueError("missing launch response")
+        return reply
+    except (ConfigError, HTTPError):
+        raise
+    except (OSError, HTTPException, ValueError):
+        # Never repeat a mutating POST on an ambiguous transport failure.
+        # A different user's newer batch must not become this chat's receipt.
+        pass
+    show_uuid = "--uuid" in args.casefold().split()
+    query = "result batch " + batch_id + (" --uuid" if show_uuid else "")
+    for delay in (0.2, 0.8):
+        await asyncio.sleep(delay)
+        try:
+            reply = await asyncio.to_thread(_rpc, cfg, query)
+            ids = [item["id"] for item in reply.get("tasks", [])]
+            if ids and ids[0] == batch_id:
+                return {"text":"已按原批次确认入队，未重复提交。\n"+reply["text"],
+                        "ids":ids, "notify":True, "show_uuid":show_uuid}
+        except HTTPError as error:
+            if error.code < 500:
+                break
+        except ConfigError:
+            break
+        except (OSError, HTTPException, ValueError, KeyError, TypeError):
+            continue
+    return {"text":f"⚠️ 未收到本机桥接响应，启动结果未确认。勿直接重发。请检查服务和端口，"
+                   f"用 /maa result batch {batch_id} 复查，并核对 /maa status。"}
+
 
 async def _handle(raw_args, *, platform="", source=None, ctx=None):
     try:
@@ -341,7 +382,10 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
     action = bits[0].casefold() if bits else ""
     can_post = callable(getattr(ctx, "apost_message", None))
     try:
-        data = await asyncio.to_thread(_rpc, cfg, raw_args, action=="result")
+        if action in ("start","linkstart"):
+            data = await _launch(cfg, raw_args)
+        else:
+            data = await asyncio.to_thread(_rpc, cfg, raw_args, action=="result")
         ids = data.get("ids", [])
         show_uuid = data.get("show_uuid", False)
         if not all(_TASK_ID.fullmatch(tid) for tid in ids):
@@ -361,18 +405,22 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
             if reply:
                 return await asyncio.to_thread(_render, reply, identity)
             if can_post:
-                deadline = start + (128 if action=="stop" else 66)
+                # Allow 60 s each for stop, first beat and recheck, plus the
+                # scheduling window (15 s) and a final polling margin.
+                deadline = start + (205 if action=="stop" else 66)
                 if reply_key not in _pending_replies:
                     _track(_follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline), reply_key)
                 return data["text"] + "\n收到结果后将尝试在本私聊回复。"
             return data["text"]
         if data.get("notify") and ids:
             if can_post:
-                _track(_notify(ctx, cfg, ids, show_uuid, identity=identity,
-                               auto_capture=action in ("start","linkstart")))
+                reply_key = (identity, ids[0])
+                if reply_key not in _pending_replies:
+                    _track(_notify(ctx, cfg, ids, show_uuid, identity=identity,
+                                   auto_capture=action in ("start","linkstart")), reply_key)
                 data["text"] += " · 未收到图片可用 /maa ss"
             else:
-                data["text"] = data["text"].replace("，结束后会发回执和截图", "")
+                data["text"] = data["text"].replace("，结束后会发回执，结果明确时附截图", "")
         if action == "result":
             return await asyncio.to_thread(_render, data, identity)
         return data["text"]
@@ -383,7 +431,7 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
         return f"⚠️ MAA 桥接 HTTP {error.code}。" + hints.get(error.code,"请检查桥接服务并用 /maa status 复查。")
     except ConfigError:
         return "MAA 插件配置无效，请检查 settings.local.json 的 bridge_url 和 control_token。"
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError, HTTPException):
         return "⚠️ 未收到本机桥接响应。请检查服务和端口，用 /maa status 或 /maa result 确认后再重试。"
     except (TypeError, ValueError, KeyError, AttributeError):
         return "⚠️ 无法读取桥接结果，请检查插件和桥接版本，用 /maa status 复查。"

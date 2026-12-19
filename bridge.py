@@ -30,9 +30,12 @@ START_TYPES = set(ALIAS_GROUPS)
 START_ARGS = tuple(sorted(START_TYPES))
 START_SQL = "type IN (" + ",".join("?" for _ in START_ARGS) + ")"
 SYMBOLS = {"SUCCESS":"✅", "FAILED":"❌", "CANCELLED":"🛑", "TIMEOUT":"⌛",
-           "RUNNING":"⏳", "QUEUED":"📥", "UNKNOWN":"⚠️"}
+           "RUNNING":"⏳", "QUEUED":"📥", "UNKNOWN":"⚠️", "STOP_OVERLAP":"⚠️"}
 PENDING = ("QUEUED", "RUNNING")
 POLL_FRESH = 15
+RECHECK_DELAY = 3
+RECHECK_WINDOW = 15
+DB_TIMEOUT = 2  # Leave time for an HTTP error before the plugin's 5 s deadline.
 HEARTBEAT_FRESH = 60
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_BODY = 4 * ((MAX_IMAGE + 2) // 3) + 65536
@@ -41,7 +44,7 @@ LABELS.update({"StopTask":"停止任务","HeartBeat":"心跳","CaptureImageNow":
 TASK_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 NOT_FOUND = "🔎 找不到这项任务。"
 HELP = ("🎮 MAA 遥控\n"
-        "/maa start <任务1,任务2>  开始任务，结束后发汇总和截图\n"
+        "/maa start <任务1,任务2>  开始任务，结束后发汇总，结果明确时附截图\n"
         "/maa ss  截图｜/maa status  状态｜/maa heartbeat  心跳\n"
         "/maa stop  停止｜/maa clear  清空待领取的启动任务\n"
         "/maa result [start | ss | heartbeat | stop | UUID]  查询整批或单项\n"
@@ -97,21 +100,38 @@ class Bridge:
                 db.executemany("UPDATE tasks SET batch_id=? WHERE id=?",
                                ((groups.setdefault(r["created"], r["id"]), r["id"]) for r in legacy))
 
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_overlaps'").fetchone():
+                # One job can overlap multiple attempts whose reports arrive
+                # out of order. A failure may only remove its own association.
+                db.execute("""CREATE TABLE stop_overlaps(
+                    job_id TEXT NOT NULL, stop_id TEXT NOT NULL, PRIMARY KEY(job_id,stop_id))""")
+                # For legacy jobs only infer overlap from strict timestamp order.
+                db.execute("""INSERT INTO stop_overlaps
+                    SELECT j.id,s.id FROM tasks j JOIN tasks s ON s.type='StopTask' AND s.rowid>j.rowid
+                    WHERE j.batch_id IS NOT NULL AND s.offered>j.offered
+                    AND (j.result IS NULL OR (j.result='SUCCESS' AND j.reported IS NOT NULL))
+                    AND (j.retired IS NULL OR s.offered<j.retired)
+                    AND (j.reported IS NULL OR s.offered<j.reported)
+                    AND (s.result='SUCCESS' OR s.result IS NULL)""")
+
     @contextmanager
-    def tx(self):
-        with closing(sqlite3.connect(self.db_path, timeout=5)) as db, db:
+    def tx(self, timeout=5):
+        with closing(sqlite3.connect(self.db_path, timeout=timeout)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             yield db
 
     @staticmethod
-    def task_state(row, now):
+    def task_state(db, row, now):
         result = row["result"]
         if result == "SUCCESS":
             if row["type"] == "HeartBeat":
                 return result, "已回复"
             if row["type"] == "StopTask":
                 return result, "已收到停止请求"
+            if row["type"] in START_TYPES and db.execute(
+                    "SELECT 1 FROM stop_overlaps WHERE job_id=? LIMIT 1", (row["id"],)).fetchone():
+                return "STOP_OVERLAP", "停止请求下发后收到 SUCCESS，可能自然完成或提前停止"
             late = row["reported"] is not None and row["reported"] >= row["expires"]
             return result, "已完成（迟到回报）" if late else "已完成"
         if result == "FAILED":
@@ -134,9 +154,10 @@ class Bridge:
             return self.command(body)
         if not (equals(body.get("user"), self.device_token) and equals(body.get("device"), self.device)):
             raise Problem(403, "访问被拒绝")
-        now = self.clock()
         with self.tx() as db:
+            now = self.clock()
             if path.endswith("getTask"):
+                self._queue_recheck(db, now)
                 db.execute("INSERT OR REPLACE INTO meta VALUES ('last_poll', ?)", (str(now),))
                 # Do not offer the previous batch again alongside the post-stop check.
                 rows = db.execute("""SELECT id,type FROM tasks
@@ -145,6 +166,15 @@ class Bridge:
                          (SELECT max(rowid) FROM tasks WHERE type='StopTask' AND result='SUCCESS'
                           AND reported IS NOT NULL), 0))
                     ORDER BY CASE type WHEN 'StopTask' THEN 0 WHEN 'HeartBeat' THEN 1 WHEN 'CaptureImageNow' THEN 2 ELSE 3 END, rowid""", (now,)).fetchall()
+                for item in rows:
+                    if item["type"] == "StopTask":
+                        # The first offer, not submission or acknowledgement, is
+                        # the boundary. Preserve ordering even with equal clocks.
+                        db.execute("""INSERT INTO stop_overlaps
+                            SELECT j.id,s.id FROM tasks j JOIN tasks s ON j.rowid<s.rowid
+                            WHERE s.id=? AND s.offered IS NULL AND j.batch_id IS NOT NULL
+                            AND j.result IS NULL AND j.retired IS NULL AND j.offered IS NOT NULL""",
+                                   (item["id"],))
                 db.executemany("UPDATE tasks SET offered=COALESCE(offered,?) WHERE id=?",
                                [(now, row["id"]) for row in rows])
                 return {"tasks": [dict(row) for row in rows]}
@@ -164,7 +194,9 @@ class Bridge:
                         value = payload.lower()
                     if value == "" and now < row["expires"]:
                         self._confirm_idle(db, row, now)
-                if row["type"] == "StopTask" and status == "SUCCESS":
+                if row["type"] == "StopTask" and status == "FAILED":
+                    db.execute("DELETE FROM stop_overlaps WHERE stop_id=?", (task,))
+                if row["type"] == "StopTask" and status == "SUCCESS" and row["retired"] is None:
                     # A heartbeat queued before the stop cannot confirm it.
                     db.execute("""INSERT INTO tasks(id,type,created,expires,parent)
                                   VALUES(?, 'HeartBeat', ?, ?, ?)""",
@@ -210,8 +242,9 @@ class Bridge:
             raise Problem(400,"无效的截图来源任务")
         now=self.clock()
         with self.tx() as db:
-            row=db.execute("SELECT type,result,expires FROM tasks WHERE id=?",(parent,)).fetchone()
-            if row is None or row["type"] not in START_TYPES or row["result"] not in ("SUCCESS","FAILED") or now>row["expires"]+120:
+            row=db.execute("SELECT * FROM tasks WHERE id=?",(parent,)).fetchone()
+            if (row is None or row["type"] not in START_TYPES or now>row["expires"]+120
+                    or self.task_state(db, row, now)[0] not in ("SUCCESS","FAILED")):
                 return {"text":NOT_FOUND}
             # One new capture per completion, isolated from any pending manual screenshot.
             tid=str(uuid.uuid5(uuid.NAMESPACE_OID,"maa-capture-after:"+parent))
@@ -226,31 +259,35 @@ class Bridge:
         if db.execute("SELECT 1 FROM tasks WHERE type='HeartBeat' AND rowid>? LIMIT 1",
                       (beat["rowid"],)).fetchone():
             return  # A newer check supersedes this out-of-order reply.
-        stop = db.execute("SELECT rowid,* FROM tasks WHERE type='StopTask' ORDER BY rowid DESC LIMIT 1").fetchone()
+        # Each unresolved stop owns a guard. A newer failed or unclaimed
+        # attempt cannot hide it. One fresh idle reply can settle several.
+        stops = db.execute("""SELECT s.rowid,s.id,s.expires,s.result,
+            (SELECT min(h.rowid) FROM tasks h WHERE h.parent=s.id AND h.type='HeartBeat') AS first_check
+            FROM tasks s WHERE s.type='StopTask' AND s.retired IS NULL AND s.offered IS NOT NULL
+            AND (s.result='SUCCESS' OR s.result IS NULL)""").fetchall()
         cutoff = 0
-        if stop and stop["retired"] is None:
-            # The linked heartbeat is inserted atomically with the stop report.
-            # Row order also handles equal timestamps and later manual checks.
-            linked = db.execute("SELECT rowid FROM tasks WHERE parent=?", (stop["id"],)).fetchone()
-            confirmed = linked and beat["rowid"] >= linked["rowid"]
+        for stop in stops:
+            confirmed = stop["first_check"] is not None and beat["rowid"] >= stop["first_check"]
             expired = stop["result"] is None and beat["created"] >= stop["expires"]
             if confirmed or expired:
                 db.execute("UPDATE tasks SET retired=? WHERE id=?", (now, stop["id"]))
                 if confirmed:
-                    cutoff = stop["rowid"]
+                    cutoff = max(cutoff, stop["rowid"])
         db.execute(f"""UPDATE tasks SET retired=? WHERE {START_SQL} AND result IS NULL
                        AND offered IS NOT NULL AND retired IS NULL AND (expires<=? OR rowid<?)""",
                    (now, *START_ARGS, beat["created"], cutoff))
 
-    @staticmethod
-    def _launch_block(db, now):
-        stop = db.execute("SELECT * FROM tasks WHERE type='StopTask' ORDER BY rowid DESC LIMIT 1").fetchone()
-        if stop and stop["retired"] is None:
+    def _launch_block(self, db, now):
+        stop = db.execute("""SELECT * FROM tasks WHERE type='StopTask' AND retired IS NULL
+            AND ((result IS NULL AND (expires>? OR offered IS NOT NULL))
+                 OR (result='SUCCESS' AND reported IS NOT NULL))
+            ORDER BY rowid DESC LIMIT 1""", (now,)).fetchone()
+        if stop:
             if not stop["result"] and stop["expires"] > now:
                 return "停止请求尚未处理，请用 /maa result stop 查看。"
-            if ((stop["result"] == "SUCCESS" and stop["reported"] is not None)
-                    or (not stop["result"] and stop["offered"] is not None)):
-                return "尚未确认停止，请用 /maa heartbeat 确认空闲后再启动。"
+            if stop["result"] == "SUCCESS" and self._stop_detail(db, stop, now, False)[0] == "RUNNING":
+                return "尚未确认停止，正在自动复查心跳。用 /maa result stop 查看。"
+            return "尚未确认停止，请用 /maa heartbeat 确认空闲后再启动。"
         previous = db.execute(f"""SELECT type FROM tasks WHERE {START_SQL} AND result IS NULL
                                  AND retired IS NULL AND offered IS NOT NULL AND expires<=? LIMIT 1""",
                               (*START_ARGS, now)).fetchone()
@@ -269,17 +306,40 @@ class Bridge:
         name = LABELS[tracked["type"]] if tracked else "有顺序任务"
         return "正在运行：" + name + ("\n运行中任务 UUID：" + current if show_uuid else "")
 
+    @staticmethod
+    def _recheck_candidate(db, now):
+        # Only the latest, timely busy heartbeat can trigger a second check.
+        # A manual heartbeat or a later stop supersedes this plan.
+        return db.execute("""SELECT h.parent,h.reported FROM tasks h JOIN tasks s ON s.id=h.parent
+            WHERE h.rowid=(SELECT max(rowid) FROM tasks WHERE type='HeartBeat')
+            AND s.rowid=(SELECT max(rowid) FROM tasks WHERE type='StopTask')
+            AND s.result='SUCCESS' AND s.retired IS NULL AND h.result='SUCCESS'
+            AND h.payload<>'' AND h.reported<h.expires AND h.reported>?
+            AND NOT EXISTS (SELECT 1 FROM tasks prior WHERE prior.parent=s.id AND prior.rowid<h.rowid)""",
+                          (now-RECHECK_WINDOW,)).fetchone()
+
+    def _queue_recheck(self, db, now):
+        plan = self._recheck_candidate(db, now)
+        if plan and now >= plan["reported"] + RECHECK_DELAY:
+            db.execute("""INSERT INTO tasks(id,type,created,expires,parent)
+                          VALUES(?, 'HeartBeat', ?, ?, ?)""",
+                       (str(uuid.uuid4()), now, now+60, plan["parent"]))
+
     def _stop_detail(self, db, stop, now, show_uuid):
-        check = db.execute("SELECT * FROM tasks WHERE parent=? AND type='HeartBeat'", (stop["id"],)).fetchone()
+        check = db.execute("""SELECT * FROM tasks WHERE parent=? AND type='HeartBeat'
+                              ORDER BY rowid DESC LIMIT 1""", (stop["id"],)).fetchone()
         prefix = "已收到停止请求。"
         if stop["retired"] is not None:
             return "SUCCESS", prefix + f"停止后心跳确认空闲（{max(0,int(now-stop['retired']))} 秒前）。"
         if check:
-            state, _ = self.task_state(check, now)
+            state, _ = self.task_state(db, check, now)
             if state in PENDING:
                 return "RUNNING", prefix + "正在用新心跳确认是否停止。"
-            if state == "SUCCESS" and check["reported"] < check["expires"]:
+            if state == "SUCCESS" and check["reported"] is not None and check["reported"] < check["expires"]:
                 info = self._heartbeat_detail(db, check, show_uuid)
+                plan = self._recheck_candidate(db, now)
+                if plan and plan["parent"] == stop["id"]:
+                    return "RUNNING", prefix + info + "。未确认停止，等待自动复查心跳。"
                 return "UNKNOWN", prefix + info + "。未确认停止，请用 /maa heartbeat 复查。"
         return "UNKNOWN", prefix + "无法确认是否停止，请用 /maa heartbeat 复查。"
 
@@ -293,17 +353,20 @@ class Bridge:
             return []
         return db.execute("SELECT * FROM tasks WHERE batch_id=? ORDER BY rowid", (first["batch_id"],)).fetchall()
 
-    def _batch(self, rows, now, device_tag, show_uuid):
+    def _batch(self, db, rows, now, device_tag, show_uuid):
         items = []
         for row in rows:
-            state, detail = self.task_state(row, now)
-            items.append(dict(id=row["id"], name=LABELS[row["type"]], state=state, detail=detail))
+            state, detail = self.task_state(db, row, now)
+            items.append(dict(id=row["id"], name=LABELS[row["type"]], state=state,
+                              reported_state=row["result"], detail=detail))
         pending = sum(item["state"] in PENDING for item in items)
         success = sum(item["state"] == "SUCCESS" for item in items)
         lines = [f"📋 启动批次{device_tag} · 成功 {success}/{len(items)} · 待处理 {pending}"]
         for item in items:
             suffix = f"（UUID：{item['id']}）" if show_uuid else ""
             lines.append(f"{SYMBOLS[item['state']]} {item['name']} · {item['detail']}{suffix}")
+        if any(i["state"] == "STOP_OVERLAP" for i in items):
+            lines.append("完成情况未确认，请查看 MAA 本机记录或用 /maa ss 核对。")
         if any(r["offered"] is not None and i["state"] == "TIMEOUT" for r, i in zip(rows, items)):
             lines.append("请先用 /maa heartbeat 确认是否空闲，勿直接重发。")
         elif any(i["state"] == "TIMEOUT" for i in items):
@@ -335,19 +398,22 @@ class Bridge:
                 and (not recent or (beat["rowid"] > recent["rowid"]
                      and (recent["reported"] or recent["created"]) <= beat["created"]))):
             lines.append(f"💓 {self._heartbeat_detail(db, beat, show_uuid)} · {max(0,int(now-beat['reported']))} 秒前心跳")
+        elif beat and beat["parent"] and beat["result"] is None and beat["expires"] > now:
+            lines.append("💓 正在等待停止后的心跳。")
         else:
             lines.append("💓 运行状态未确认，用 /maa heartbeat 查询。")
         if block:
             lines.append("⚠️ " + block)
         elif recent and recent["type"] == "StopTask":
-            _, detail = self.task_state(recent, now)
+            _, detail = self.task_state(db, recent, now)
             if recent["result"] == "SUCCESS":
                 _, detail = self._stop_detail(db, recent, now, show_uuid)
             lines.append("最近停止请求 · " + detail)
         rows = self._batch_rows(db)
         if rows:
-            lines.append(self._batch(rows, now, "", show_uuid)["text"])
-            if any(self.task_state(r, now)[0] in PENDING for r in rows):
+            batch = self._batch(db, rows, now, "", show_uuid)
+            lines.append(batch["text"])
+            if not block and not batch["terminal"]:
                 lines.append(f"已排队 {max(0,int(now-rows[0]['created']))} 秒 · /maa stop 请求停止")
         else:
             lines.append("暂无启动任务。")
@@ -388,9 +454,12 @@ class Bridge:
         device_tag = f" [{device_name}]" if device_name else ""
         def uuid_line(tid):
             return f"\nUUID：{tid}" if show_uuid else ""
-        now = self.clock()
+        batch_id = body.get("batch_id") if launch else None
+        if batch_id is not None and (not isinstance(batch_id, str) or not TASK_UUID.fullmatch(batch_id)):
+            raise Problem(400, "无效批次编号")
         order=" ORDER BY rowid DESC LIMIT 1"
-        with self.tx() as db:
+        with self.tx(timeout=DB_TIMEOUT) as db:
+            now = self.clock()
             if action == "help":
                 return {"text":HELP}
             if action == "status":
@@ -403,7 +472,7 @@ class Bridge:
                     rows = self._batch_rows(db, params[1].lower() if key=="batch" else None)
                     if not rows:
                         return {"text":NOT_FOUND}
-                    return {**self._batch(rows, now, device_tag, show_uuid), "device":device_name}
+                    return {**self._batch(db, rows, now, device_tag, show_uuid), "device":device_name}
                 if key in ("ss","screenshot","cap","stop","heartbeat"):
                     kind = TASK_TYPES.get(key, "CaptureImageNow")
                     row=db.execute("SELECT * FROM tasks WHERE type=?"+order,(kind,)).fetchone()
@@ -413,7 +482,7 @@ class Bridge:
                     row=db.execute("SELECT * FROM tasks"+order).fetchone()
                 if not row:
                     return {"text":NOT_FOUND}
-                state, detail=self.task_state(row,now)
+                state, detail=self.task_state(db, row,now)
                 kind = row["type"]
                 if kind=="HeartBeat" and state=="SUCCESS":
                     detail = self._heartbeat_detail(db, row, show_uuid)
@@ -423,6 +492,8 @@ class Bridge:
                         detail += f" · {max(0,int(now-row['reported']))} 秒前心跳"
                 elif kind=="StopTask" and state=="SUCCESS":
                     state, detail = self._stop_detail(db, row, now, show_uuid)
+                elif state == "STOP_OVERLAP":
+                    detail += "。完成情况未确认，请查看 MAA 本机记录或用 /maa ss 核对。"
                 elif state in ("TIMEOUT","FAILED"):
                     if kind in ("StopTask","HeartBeat") or (kind in START_TYPES and state=="TIMEOUT" and row["offered"] is not None):
                         detail += "。请用 /maa heartbeat 确认运行状态，勿直接重发启动任务。"
@@ -435,7 +506,8 @@ class Bridge:
                     detail += f" · {max(0,int(now-row['reported']))} 秒前收到"
                 reply={"text":f"{SYMBOLS[state]} {label}{device_tag}\n{detail}"+uuid_line(row["id"]),
                        "terminal":state not in PENDING,
-                       "task":{"name":label,"state":state,"detail":detail,"device":device_name}}
+                       "task":{"name":label,"state":state,"reported_state":row["result"],
+                               "detail":detail,"device":device_name}}
                 if row["type"]=="CaptureImageNow" and state=="SUCCESS":
                     self.prune_images(db,now)
                     img=db.execute("SELECT ext,content FROM screenshots WHERE task=?",(row["id"],)).fetchone()
@@ -444,6 +516,16 @@ class Bridge:
                     elif not img:
                         reply["text"]=f"⌛ 截图{device_tag}\n图片已过期，请用 /maa ss 重新截图。"+uuid_line(row["id"])
                 return reply
+            if launch and batch_id:
+                # Optional client-generated first UUID. A lost response can be
+                # reconciled using the existing read-only result batch command.
+                batch_id = batch_id.lower()
+                if db.execute("SELECT 1 FROM tasks WHERE id=?", (batch_id,)).fetchone():
+                    rows = self._batch_rows(db, batch_id)
+                    if not rows or rows[0]["id"] != batch_id or [r["type"] for r in rows] != kinds:
+                        raise Problem(409, "批次编号与原请求不符")
+                    return {"text":"已找到原批次，未重复提交。\n"+self._batch(db, rows, now, device_tag, show_uuid)["text"],
+                            "ids":[r["id"] for r in rows], "notify":True, "show_uuid":show_uuid}
             if launch:
                 reason = self._launch_block(db, now)
                 if reason:
@@ -455,12 +537,11 @@ class Bridge:
                 if action=="clear":
                     return {"text":f"🧹 已清除 {removed} 项待领取任务{device_tag}。"}
             if action=="stop":
-                waiting = db.execute("""SELECT s.id FROM tasks s JOIN tasks h ON h.parent=s.id
-                    WHERE s.type='StopTask' AND s.retired IS NULL AND h.result IS NULL AND h.expires>?
-                    AND s.rowid=(SELECT max(rowid) FROM tasks WHERE type='StopTask')""",(now,)).fetchone()
-                if waiting:
-                    return {"text":f"⏳ 正在确认停止状态{device_tag}。用 /maa result stop 查看。"+uuid_line(waiting["id"]),
-                            "waiting_id":waiting["id"],"show_uuid":show_uuid}
+                last = db.execute("SELECT * FROM tasks WHERE type='StopTask'"+order).fetchone()
+                if (last and last["result"] == "SUCCESS"
+                        and self._stop_detail(db, last, now, show_uuid)[0] == "RUNNING"):
+                    return {"text":f"⏳ 正在确认停止状态{device_tag}。用 /maa result stop 查看。"+uuid_line(last["id"]),
+                            "waiting_id":last["id"],"show_uuid":show_uuid}
             existing=db.execute("""SELECT type,id,created FROM tasks WHERE result IS NULL
                                    AND (type!='HeartBeat' OR rowid=(SELECT max(rowid) FROM tasks WHERE type='HeartBeat'))
                                    AND retired IS NULL AND expires>? ORDER BY rowid DESC""",(now,))
@@ -477,23 +558,26 @@ class Bridge:
                 kind, tid = matched["type"], matched["id"]
                 msg = f"⏳ {LABELS[kind]}仍在等待处理{device_tag}。"
                 if launch:
-                    return {"text":msg+"\n"+self._batch(self._batch_rows(db,tid),now,"",show_uuid)["text"]}
+                    return {"text":msg+"\n"+self._batch(db, self._batch_rows(db,tid),now,"",show_uuid)["text"]}
                 query = "ss" if action=="screenshot" else action
                 return {"text":msg+f"\n用 /maa result {query} 查看。"+uuid_line(tid),
                         "waiting_id":tid,"show_uuid":show_uuid}
+            plan = self._recheck_candidate(db, now) if action=="heartbeat" else None
             ids=[str(uuid.uuid4()) for _ in kinds]
+            if batch_id:
+                ids[0] = batch_id
             for kind, tid in zip(kinds, ids):
                 ttl=900 if launch else 60
-                db.execute("INSERT INTO tasks(id,type,created,expires,batch_id) VALUES(?,?,?,?,?)",
-                           (tid,kind,now,now+ttl,ids[0] if launch else None))
+                db.execute("INSERT INTO tasks(id,type,created,expires,batch_id,parent) VALUES(?,?,?,?,?,?)",
+                           (tid,kind,now,now+ttl,ids[0] if launch else None,plan["parent"] if plan else None))
             if launch:
                 items="\n".join(f"• {LABELS[k]}"+(f"（UUID：{tid}）" if show_uuid else "")
                                 for k,tid in zip(kinds,ids))
-                msg=f"✅ 已添加 {len(ids)} 项任务{device_tag}\n{items}\n等待 MAA 领取，结束后会发回执和截图。\n进度 /maa result start"
+                msg=f"✅ 已添加 {len(ids)} 项任务{device_tag}\n{items}\n等待 MAA 领取，结束后会发回执，结果明确时附截图。\n进度 /maa result start"
             else:
                 symbol={"screenshot":"📸","heartbeat":"💓","stop":"🛑"}[action]
                 query="ss" if action=="screenshot" else action
-                note=f"已取消 {removed} 项待领取任务，正在确认停止状态。" if action=="stop" else "等待 MAA 响应。"
+                note=f"已取消 {removed} 项待领取任务，正在确认停止状态，首次心跳仍忙时会自动复查一次。" if action=="stop" else "等待 MAA 响应。"
                 msg=(f"{symbol} 已提交{LABELS[kinds[0]]}请求{device_tag}\n"
                      f"{note}用 /maa result {query} 查看。"+uuid_line(ids[0]))
             return {"text":msg,"ids":ids,"notify":launch,"show_uuid":show_uuid}
@@ -511,6 +595,7 @@ class DeviceRouter:
         specs={primary:cfg, **extra}
         self.control_token=cfg["control_token"]
         self.guard=threading.Lock()
+        self.launch_guard=threading.Lock()
         self.root=self.active=primary
         self.names={}
         self.by_id={}
@@ -593,6 +678,23 @@ class DeviceRouter:
                     return capture
             return {"text":NOT_FOUND}
         bridge=dict(routes)[active]
+        if action in ("start","linkstart") and "batch_id" in body:
+            batch_id = body["batch_id"]
+            if not isinstance(batch_id, str) or not TASK_UUID.fullmatch(batch_id):
+                raise Problem(400, "无效批次编号")
+            # Serialize keyed submissions across routes, without holding the
+            # device selection lock or delaying MAA callbacks.
+            if not self.launch_guard.acquire(timeout=DB_TIMEOUT):
+                raise Problem(503, "启动请求繁忙")
+            try:
+                for name, other in routes:
+                    if other is not bridge:
+                        with closing(sqlite3.connect(other.db_path, timeout=DB_TIMEOUT)) as db:
+                            if db.execute("SELECT 1 FROM tasks WHERE id=?", (batch_id.lower(),)).fetchone():
+                                return other.command(body, device_name=name)
+                return bridge.command(body, device_name=active)
+            finally:
+                self.launch_guard.release()
         reply=bridge.command(body,device_name=active)
         # Explicit UUIDs still resolve after switching devices, including when --uuid is present.
         if action=="result" and reply.get("text")==NOT_FOUND and any(TASK_UUID.fullmatch(v) for v in bits[1:]):
