@@ -1,5 +1,6 @@
 {
   "bridge_url": "http://127.0.0.1:2829",
+  "qq_interactions": true,
   "control_token": "YOUR_LOCAL_BRIDGE_CONTROL_TOKEN",
   "operators": [
     {"platform": "qqbot", "user_id": "FIRST_VERIFIED_OPENID", "chat_id": "FIRST_VERIFIED_OPENID"},

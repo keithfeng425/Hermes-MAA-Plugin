@@ -16,6 +16,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="maa-hermes-smoke-") as tmp:
         root = Path(tmp)
         os.environ["HERMES_HOME"] = str(root / "home")
+        os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
         from hermes_cli.plugins import discover_plugins, get_plugin_command_handler
         from hermes_cli.plugin_command_dispatch import invoke_plugin_command
         from gateway.config import Platform

@@ -328,6 +328,7 @@ class Bridge:
         # An older heartbeat can arrive after the expiry of an offered task.
         # Do not show "idle" beside a warning that a new check is needed.
         block = self._launch_block(db, now)
+        running = None
         if (beat and beat["result"] == "SUCCESS" and beat["reported"] is not None
                 and beat["reported"] < beat["expires"] and beat["payload"] is not None
                 and not (block and beat["payload"] == "")
@@ -335,6 +336,7 @@ class Bridge:
                 and (not recent or (beat["rowid"] > recent["rowid"]
                      and (recent["reported"] or recent["created"]) <= beat["created"]))):
             lines.append(f"💓 {self._heartbeat_detail(db, beat, show_uuid)} · {max(0,int(now-beat['reported']))} 秒前心跳")
+            running = self._running_id(db, beat)
         else:
             lines.append("💓 运行状态未确认，用 /maa heartbeat 查询。")
         if block:
@@ -351,7 +353,16 @@ class Bridge:
                 lines.append(f"已排队 {max(0,int(now-rows[0]['created']))} 秒 · /maa stop 请求停止")
         else:
             lines.append("暂无启动任务。")
-        return {"text":"\n".join(lines)}
+        return {"text":"\n".join(lines), "batch_task_id":rows[0]["id"] if rows else None,
+                "running_task_id":running, "stop_pending":bool(block and recent and recent["type"]=="StopTask")}
+
+    @staticmethod
+    def _running_id(db, beat):
+        # A heartbeat can refer to a local MAA job unknown to this bridge.
+        tid = beat["payload"]
+        if tid and db.execute(f"SELECT 1 FROM tasks WHERE id=? AND {START_SQL}", (tid, *START_ARGS)).fetchone():
+            return tid
+        return None
 
     def command(self, body, device_name=None):
         raw = body.get("args")
@@ -434,6 +445,8 @@ class Bridge:
                 if kind=="CaptureImageNow" and state=="SUCCESS" and row["reported"] is not None:
                     detail += f" · {max(0,int(now-row['reported']))} 秒前收到"
                 reply={"text":f"{SYMBOLS[state]} {label}{device_tag}\n{detail}"+uuid_line(row["id"]),
+                       "task_id":row["id"], "task_type":kind, "batch_task_id":row["id"] if row["batch_id"] else None,
+                       "running_task_id":self._running_id(db, row) if kind=="HeartBeat" and state=="SUCCESS" else None,
                        "terminal":state not in PENDING,
                        "task":{"name":label,"state":state,"detail":detail,"device":device_name}}
                 if row["type"]=="CaptureImageNow" and state=="SUCCESS":
@@ -477,7 +490,8 @@ class Bridge:
                 kind, tid = matched["type"], matched["id"]
                 msg = f"⏳ {LABELS[kind]}仍在等待处理{device_tag}。"
                 if launch:
-                    return {"text":msg+"\n"+self._batch(self._batch_rows(db,tid),now,"",show_uuid)["text"]}
+                    return {"text":msg+"\n"+self._batch(self._batch_rows(db,tid),now,"",show_uuid)["text"],
+                            "batch_task_id":tid}
                 query = "ss" if action=="screenshot" else action
                 return {"text":msg+f"\n用 /maa result {query} 查看。"+uuid_line(tid),
                         "waiting_id":tid,"show_uuid":show_uuid}

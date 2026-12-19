@@ -1,4 +1,6 @@
 import asyncio
+import os
+import tempfile
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, patch
 import sys
@@ -6,11 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import maa_remote
-from gateway import plugin_messages
-from gateway import session_context
-from hermes_cli import plugin_messages as facade
 
 async def main():
+    from gateway import plugin_messages
+    from gateway import session_context
+    from hermes_cli import plugin_messages as facade
     bot=Obj(platform="qqbot",user_id="verified-2",chat_id="verified-2",chat_type="dm")
     identity=maa_remote._from_source(bot)
     config={"operators":[{"platform":"qqbot","user_id":"verified-2","chat_id":"verified-2"}]}
@@ -33,4 +35,7 @@ async def main():
     print("PASS: wrong QQ route and revoked operator did not receive receipts")
 
 if __name__=="__main__":
-    asyncio.run(main())
+    with tempfile.TemporaryDirectory(prefix="maa-qq-scope-") as tmp:
+        os.environ["HERMES_HOME"]=tmp
+        os.environ["HERMES_DISABLE_LAZY_INSTALLS"]="1"
+        asyncio.run(main())

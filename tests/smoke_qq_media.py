@@ -11,6 +11,7 @@ sys.path.insert(0,str(Path(os.environ["LOCALAPPDATA"])/"hermes"/"plugins"))
 def main():
     with tempfile.TemporaryDirectory(prefix="maa-qq-media-") as tmp:
         os.environ["HERMES_HOME"]=tmp
+        os.environ["HERMES_DISABLE_LAZY_INSTALLS"]="1"
         from gateway.config import PlatformConfig
         from gateway.platform_registry import PlatformEntry, platform_registry
         from gateway.plugin_messages import PostTarget, post

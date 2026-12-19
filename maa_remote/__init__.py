@@ -11,6 +11,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
 
+from . import qq_ui
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -108,7 +110,22 @@ _FAST_POLLS = 6
 _IMAGE_HINT = "图片未确认送达。用 /maa result ss 取最近截图，或 /maa ss 重新截图。"
 _REVOKED = "此会话未授权使用 /maa。"
 _log = logging.getLogger(__name__)
-_TASK_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_TASK_ID = qq_ui.TASK_ID
+
+
+def _interactive(cfg, source):
+    """Fail back to plain commands if the gateway cannot confirm QQ Markdown."""
+    if cfg.get("qq_interactions", True) is not True:
+        return False
+    try:
+        from hermes_cli.plugin_messages import _gateway_loop
+        runner, loop = _gateway_loop()
+        if runner is None or loop is not asyncio.get_running_loop():
+            return False
+        adapter = runner._delivery_adapter_for(source)
+        return getattr(adapter, "_markdown_support", False) is True
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, KeyError):
+        return False
 
 def _cache_dir():
     return Path(__file__).resolve().parents[2] / "image_cache"
@@ -202,6 +219,10 @@ async def _wait_result(cfg, tid, image, show_uuid, deadline, *, fast=False):
     return None
 
 
+class _CapturePending(Exception):
+    """A capture was queued but its native image delivery was not confirmed."""
+
+
 async def _capture_and_send(cfg, target, parent, identity):
     if (not _matches_target(target, identity)
             or not callable(getattr(target.adapter, "send_image_file", None))
@@ -211,8 +232,13 @@ async def _capture_and_send(cfg, target, parent, identity):
     ids = queued.get("ids", [])
     if len(ids) != 1 or not _TASK_ID.fullmatch(ids[0]):
         return False
-    reply = await _wait_result(cfg, ids[0], True, False, time.monotonic()+66)
-    return bool(reply and reply.get("image") and await _send_image(target, reply["image"], identity))
+    try:
+        reply = await _wait_result(cfg, ids[0], True, False, time.monotonic()+66)
+        if reply and reply.get("image") and await _send_image(target, reply["image"], identity):
+            return True
+    except (OSError, ValueError, KeyError, RuntimeError, AttributeError, TypeError, asyncio.TimeoutError) as exc:
+        raise _CapturePending(ids[0]) from exc
+    raise _CapturePending(ids[0])
 
 
 async def _deliver(ctx, identity, message):
@@ -227,22 +253,24 @@ async def _deliver(ctx, identity, message):
     return None
 
 
-async def _follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline):
+async def _follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline, *, interactive=False):
     try:
         reply = await _wait_result(cfg, tid, key=="ss", show_uuid, deadline)
     except (ValueError, KeyError, TypeError, AttributeError):
         reply = None
     if not reply:
-        await _deliver(ctx, identity, f"⚠️ 暂时无法确认结果，请用 /maa result {key} 查看。")
+        hint = f"⚠️ 暂时无法确认结果，请用 /maa result {key} 查看。"
+        await _deliver(ctx, identity, qq_ui.for_task(hint, tid, key) if interactive else hint)
         return
-    target = await _deliver(ctx, identity, reply["text"])
+    text = qq_ui.decorate(reply, key, show_uuid) if interactive else reply["text"]
+    target = await _deliver(ctx, identity, text)
     if target and reply.get("image"):
         try:
             if await _send_image(target, reply["image"], identity):
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, asyncio.TimeoutError):
             pass
-        await _deliver(ctx, identity, _IMAGE_HINT)
+        await _deliver(ctx, identity, qq_ui.for_task(_IMAGE_HINT, tid, "ss") if interactive else _IMAGE_HINT)
 
 
 def _track(coro, reply_key=None):
@@ -286,7 +314,7 @@ def _receipt(ids, done, show_uuid):
         lines.append("请结合截图或 MAA 本机记录检查失败项。")
     return title+"\n"+"\n".join(lines)
 
-async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=False):
+async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=False, interactive=False):
     # Preserve the originating authorized DM context. Read errors can be retried;
     # do not retry an uncertain send, which could duplicate the receipt.
     deadline=time.monotonic()+960
@@ -308,19 +336,27 @@ async def _notify(ctx, cfg, ids, show_uuid=False, *, identity, auto_capture=Fals
         item = done.setdefault(tid, {"name":"任务"})
         if item.get("state") in (None, "QUEUED", "RUNNING"):
             item.update(state="UNKNOWN", detail="暂时无法查到最终回报")
-    target = await _deliver(ctx, identity, _receipt(ids, done, show_uuid))
+    text = _receipt(ids, done, show_uuid)
+    if interactive:
+        items = [dict(done[tid], id=tid) for tid in ids]
+        text = qq_ui.decorate({"text":text, "tasks":items}, "result", show_uuid)
+    target = await _deliver(ctx, identity, text)
     if not target:
         return
     states = [done[tid]["state"] for tid in ids]
     finished = [tid for tid in ids if done[tid]["state"] in ("SUCCESS","FAILED")]
     if auto_capture and finished and not {"TIMEOUT","UNKNOWN"}.intersection(states):
+        hint = _IMAGE_HINT
         try:
             if await _capture_and_send(cfg, target, finished[-1], identity):
                 return
+        except _CapturePending as exc:
+            if interactive:
+                hint = qq_ui.for_task(hint, exc.args[0], "ss")
         except (OSError, ValueError, KeyError, RuntimeError, AttributeError, TypeError, asyncio.TimeoutError):
             pass
         if callable(getattr(target.adapter, "send_image_file", None)):
-            await _deliver(ctx, identity, _IMAGE_HINT)
+            await _deliver(ctx, identity, hint)
 
 async def _handle(raw_args, *, platform="", source=None, ctx=None):
     try:
@@ -339,6 +375,16 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
 
     bits = raw_args.split()
     action = bits[0].casefold() if bits else ""
+    interactive = _interactive(cfg, source)
+    if not bits or (len(bits) == 1 and action in ("help", "tasks", "results")):
+        return qq_ui.menu(action, interactive)
+    requested_uuid = "--uuid" in raw_args.casefold().split()
+
+    def present(reply):
+        if interactive:
+            reply["text"] = qq_ui.decorate(reply, action, requested_uuid)
+        return reply["text"]
+
     can_post = callable(getattr(ctx, "apost_message", None))
     try:
         data = await asyncio.to_thread(_rpc, cfg, raw_args, action=="result")
@@ -352,27 +398,31 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
                 raise ValueError("invalid bridge task")
             reply_key = (identity, tid)
             if reply_key in _pending_replies:
-                return data["text"] + "\n已在本私聊跟进，无需重复提交。"
+                data["text"] += "\n已在本私聊跟进，无需重复提交。"
+                return present(data)
             key = "ss" if action in ("ss","cap","screenshot") else action
             start = time.monotonic()
             reply = await _wait_result(cfg, tid, key=="ss", show_uuid, start+4, fast=True)
             if identity not in _operators(_settings()):
                 return _REVOKED
             if reply:
+                present(reply)
                 return await asyncio.to_thread(_render, reply, identity)
             if can_post:
                 deadline = start + (128 if action=="stop" else 66)
                 if reply_key not in _pending_replies:
-                    _track(_follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline), reply_key)
-                return data["text"] + "\n收到结果后将尝试在本私聊回复。"
-            return data["text"]
+                    _track(_follow_up(ctx, cfg, identity, tid, key, show_uuid, deadline,
+                                      interactive=interactive), reply_key)
+                data["text"] += "\n收到结果后将尝试在本私聊回复。"
+            return present(data)
         if data.get("notify") and ids:
             if can_post:
                 _track(_notify(ctx, cfg, ids, show_uuid, identity=identity,
-                               auto_capture=action in ("start","linkstart")))
+                               auto_capture=action in ("start","linkstart"), interactive=interactive))
                 data["text"] += " · 未收到图片可用 /maa ss"
             else:
                 data["text"] = data["text"].replace("，结束后会发回执和截图", "")
+        present(data)
         if action == "result":
             return await asyncio.to_thread(_render, data, identity)
         return data["text"]
@@ -395,4 +445,4 @@ def register(ctx):
     async def handler(raw_args, *, platform="", source=None):
         return await _handle(raw_args,platform=platform,source=source,ctx=ctx)
     ctx.register_command("maa", handler=handler, description="控制已授权的 MAA 桌面实例",
-                         args_hint="status | start | linkstart | stop | clear | heartbeat | ss | result | list | switch | rename", **options)
+                         args_hint="help | status | results | result | tasks | start | linkstart | stop | clear | heartbeat | ss | list | switch | rename", **options)
