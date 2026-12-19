@@ -1,58 +1,162 @@
-# Hermes /maa 远程控制
+# Hermes /maa 远程控制 v0.3.0
 
 通过 Hermes 的 QQ Bot 私聊控制 Windows 上的 MAA。你可以批量启动任务、查看进度、请求停止、获取截图并接收回执。MAA 继续使用本机的模拟器和任务设置，主动向桥接服务轮询并回报结果。
 
 这是独立维护的非官方插件。固定的 `/maa` 命令由插件直接处理，无需调用大模型，也不提供任意命令执行接口。
 
-**版本说明**　当前源码在 v0.2.3 基础上增加了批次追踪、启动响应丢失后的查询恢复、停止后心跳复查和超时保护。请配套使用本目录的桥接和插件。历史说明见 [v0.2.1](V0.2.1-README.md)、[v0.2.2](V0.2.2-README.md) 和 [v0.2.3](V0.2.3-README.md)，当前命令行为以本文为准。
+**[下载安装包](https://github.com/keithfeng425/Hermes-MAA-Plugin/releases/download/v0.3.0/Hermes-MAA-Plugin-v0.3.0.zip)** · [SHA256SUMS.txt](https://github.com/keithfeng425/Hermes-MAA-Plugin/releases/download/v0.3.0/SHA256SUMS.txt) · [更新说明](V0.3.0-README.md) · [在 QQ 中使用](#在-qq-中使用)
+
+v0.3.0 支持 QQ 私聊快捷菜单、命令预填和按编号查询单项或整批结果。启动响应丢失时会按原编号复查，停止后会自动复查心跳。请配套使用同一版本的桥接和插件。已有用户请先看[升级与回退](#升级与回退)。
 
 ```text
 QQ 私聊 → Hermes /maa 插件 → 本机控制接口 → SQLite 队列
 Windows MAA → getTask（取任务）/ reportStatus（回报）→ 同一桥接服务
 ```
 
-## 本地测试
+## 首次安装（Windows 同机，单人私聊）
 
-在包根目录以 Python 3.10+ 运行：
+下面假设 Hermes Gateway、桥接和 Windows 版 MAA 都能访问同一个 `127.0.0.1`。**需要安装两部分**，Hermes 插件负责接收 QQ 命令，常驻的 `bridge.py` 负责与 MAA 通信。只复制插件可以看到菜单，但无法查询设备状态。
 
-```sh
-python -m unittest discover -s tests -v
+### 下载安装包并校验
+
+从 [v0.3.0 发布页](https://github.com/keithfeng425/Hermes-MAA-Plugin/releases/tag/v0.3.0) 的 Assets 下载 `Hermes-MAA-Plugin-v0.3.0.zip` 和 `SHA256SUMS.txt`，放在同一目录。校验文件只对应这个安装包。GitHub 自动生成的 Source code 压缩包有不同的哈希。
+
+在下载目录打开 PowerShell，执行下面的命令。校验不通过时请停止安装。解压后，先阅读步骤 1，再在解压出的文件夹内继续。
+
+```powershell
+$Zip = 'Hermes-MAA-Plugin-v0.3.0.zip'
+$Hash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256 -ErrorAction Stop).Hash
+$Expected = (Get-Content -LiteralPath .\SHA256SUMS.txt -Raw -ErrorAction Stop).Trim()
+if ($Expected -ne "$Hash  $Zip") { throw '安装包校验失败，请重新下载同一版本的两个文件' }
+Expand-Archive -LiteralPath $Zip -DestinationPath . -ErrorAction Stop
+Set-Location -LiteralPath .\Hermes-MAA-Plugin-v0.3.0
 ```
 
-单元测试仅需 Python 标准库，使用回环 HTTP、临时 SQLite、模拟会话和模拟 MAA。无需 QQ 凭据、模拟器或模型密钥。
+### 1. 准备自己的机器人和设备
 
-以下冒烟测试需要另行准备独立环境，不会随单元测试自动运行。
+1. 先按 [Hermes 官方 QQ Bot 说明](https://hermesagent.com/docs/zh-Hans/user-guide/messaging/qqbot) 配好自己的机器人、私聊授权和 Gateway。确认自己的 QQ 已获准使用该机器人的命令。插件还会单独检查操作员名单。
+2. 在**该机器人的私聊**发送 `/whoami`，核对平台为 `qqbot`、会话为私聊，记下用户 ID。已验证的 Hermes 1.0.0 与 QQ Bot 适配器 2.0.0 在单聊中用同一 OpenID 作为 `user_id` 和 `chat_id`，因此下面只需输入一次。不要填 QQ 号、群号或机器人的 AppID。若你的适配器分别提供不同的 ID，请在启用插件前将配置中的 `chat_id` 改为实际私聊 ID。
+3. 在 MAA 的远程控制设置里记下**设备标识符**，备份原有两个端点和用户标识符。先不更改绑定。
+4. 确认 PowerShell 当前目录中有 `bridge.py`、`bridge.example.json` 和 `maa_remote`，并且 `python --version` 和 `hermes --version` 可用。桥接只用 Python 标准库，建议用 Python 3.12–3.14，无需为桥接安装额外的 pip 包。
 
-- `tests/smoke_hermes.py` 使用已安装的 Hermes 检查插件发现与命令分派。
-- `tests/smoke_qq_scope.py` 需要 Hermes 的 Gateway 模块，模拟私聊路由和授权变更。
-- `tests/smoke_qq_media.py` 需要 Windows、Hermes 和已安装的 QQ Bot 适配器，使用模拟上传与消息接口。
-- `tests/smoke_qq_ui.py` 使用相同环境，模拟 QQ 单聊菜单、点击后回传的命令、后台回执与纯文本回退。四个冒烟脚本均使用临时 Hermes 目录并关闭自动安装依赖。
-- `tests/smoke_qq_devices.py` 另行检查 QQ 适配器实际构造的纯文本和 Markdown 消息体，模拟网络接口。可用临时目录中的适配器副本对照复测，见下文。
+### 2. 找到正在接收 QQ 消息的 Hermes 配置目录
 
-单独复测关键流程可运行 `python -B -m unittest discover -s tests -p test_workflows.py -v`。其中包含停止时序、重复停止、跨重启复查、旧库迁移、SQLite 写锁和入队响应丢失测试。模拟测试不能确认实际 QQ 送达或特定 MAA 版本的执行效果。
+用运行 Gateway 的同一系统账号执行。以下几段命令在**同一个 PowerShell 窗口**依次运行。若使用命名 Profile，例如 `game`，把第一行改成 `$ProfileArgs = @('-p', 'game')`。
 
-## 本地联调步骤
+```powershell
+$ProfileArgs = @()
+$ConfigFile = hermes @ProfileArgs config path
+if ($LASTEXITCODE -ne 0 -or @($ConfigFile).Count -ne 1 -or
+    !(Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { throw '请先确认 Hermes 配置文件路径' }
+$HermesDir = Split-Path -LiteralPath $ConfigFile
+$PluginDir = Join-Path $HermesDir 'plugins\maa_remote'
+$DataDir = Join-Path $HermesDir 'maa-remote-data'
+$ConfigFile
+$PluginDir
+$DataDir
+```
 
-1. 先确认 Hermes Gateway 的 `qqbot` 私聊可用，适配器已启用用户白名单，并且 Hermes 能向命令处理器提供 `source`。通过私聊 `/whoami` 核对平台、用户 ID 和私聊 ID。仅填写已验证的身份，删除示例中的多余条目。只支持 `qqbot` 私聊。配置 `operators` 后以该名单为准，未配置时沿用 `owner`。
-2. 生成两份独立令牌（分别运行下面命令一次），只保存到配置文件，不要贴进 QQ 或聊天：
-   ```sh
-   python -c "import secrets; print(secrets.token_urlsafe(32))"
-   ```
-3. 把 `bridge.example.json` 复制为同目录的 `bridge.local.json`，填入 MAA 设置中的**设备标识符**，以及两个令牌。把整个 `maa_remote` 文件夹放到 Hermes **正在运行的 profile** 的 `plugins` 子目录（默认 `~/.hermes/plugins/maa_remote`），将其中的 `settings.example.json` 复制为 `settings.local.json`。填相同的 **control_token**，以及 QQ 私聊身份。**device_token** 只放在桥接配置与 MAA，不需要放到 Hermes 插件配置。限制这些文件的权限：Linux 可用 `chmod 600`，Windows 使用当前服务账号专属的目录权限。
-4. 在 **与 Hermes Gateway 共用本机回环网络** 的环境中启动：
-   ```sh
-   python bridge.py --config bridge.local.json --port 2829
-   hermes plugins enable maa_remote
-   ```
-   两条命令分开运行；第一条持续运行。若用命名 profile，后者用 `hermes -p PROFILE plugins enable maa_remote`，然后重启该 Gateway。Docker 中「同一台物理机」不等于「同一个回环网络」：默认方案要求桥接与 Gateway 共享回环，不能把 `127.0.0.1` 当成另一个容器或 Windows 主机的回环。先在授权 QQ 私聊执行 `/maa status`，预期显示尚未轮询。
-5. **记下原 MAA 的两个 URL 和用户标识符，暂不清除原绑定。** 如果 Windows 上的 MAA 能直达同一回环上的桥接服务，将设置改为：
-   - 获取任务端点：`http://127.0.0.1:2829/maa/getTask`
-   - 汇报状态端点：`http://127.0.0.1:2829/maa/reportStatus`
-   - 用户标识符：填新的 **device_token**（不是 QQ 号），设备标识符不改。
+核对第一行路径是目标 Gateway 的 `config.yaml`。后两行分别是插件和桥接的安装位置。若路径不对，请先选对 Profile。**已有安装请跳到[升级与回退](#升级与回退)**，不要重新生成令牌。
 
-   如果 Hermes 与 MAA 不共享回环，使用经批准的内网或 VPN 上的 HTTPS 反向代理，把上面两个 **确切路径**代理到桥接服务。不要代理 `/control/command`，不要向公网开放桥接端口。桥接固定只监听 IPv4 回环；示例的明文 HTTP 只用于同机测试，MAA 可能提示。限流时要允许 MAA 的正常轮询（默认约 1 次/秒）。
-6. 先测试 MAA「测试连接」，再在授权 QQ 私聊发送 `/maa status` 和 `/maa heartbeat`。等到能看到轮询和有效心跳，再考虑启动测试。若收到等待提示，可用 `/maa result heartbeat` 复查。联调停止时，在桌面核对 MAA 是否确实空闲。
-7. 如需回退，先在 MAA 桌面确认任务已停止，再恢复原来的端点和用户标识符，核对原控制端并停止新桥接。避免两套控制端重复派发同一任务。
+### 3. 复制文件并生成本机配置
+
+以下命令只适合首次安装。它读取仓库里的两个 JSON 示例，保留一名操作员，自动生成两个不同的随机令牌，并将配置写到上一步的目录。请确保这些目录只有运行服务的账号可以访问。遇到错误先停止，检查提示和已有文件，避免覆盖旧数据。
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    if ((Test-Path -LiteralPath $PluginDir) -or (Test-Path -LiteralPath $DataDir)) {
+        throw '插件或数据目录已存在，请检查已有安装'
+    }
+    $Bridge = Get-Content -Raw -Encoding UTF8 .\bridge.example.json | ConvertFrom-Json
+    $Settings = Get-Content -Raw -Encoding UTF8 .\maa_remote\settings.example.json | ConvertFrom-Json
+    $Device = (Read-Host 'MAA 设备标识符').Trim()
+    $OpenId = (Read-Host '同一机器人私聊 /whoami 的用户 ID').Trim()
+    if (!$Device -or $Device.Length -gt 200 -or !$OpenId) { throw '请核对设备标识符和用户 ID' }
+
+    $Keys = @(python -c "import secrets; print(secrets.token_urlsafe(32)); print(secrets.token_urlsafe(32))")
+    if ($LASTEXITCODE -ne 0 -or $Keys.Count -ne 2 -or $Keys[0] -eq $Keys[1]) {
+        throw '令牌生成失败'
+    }
+    $Bridge.device = $Device
+    $Bridge.device_token = $Keys[0]
+    $Bridge.control_token = $Keys[1]
+    $Settings.control_token = $Bridge.control_token
+    $Settings.operators = @(@{platform='qqbot'; user_id=$OpenId; chat_id=$OpenId})
+
+    New-Item -ItemType Directory -Path $PluginDir, $DataDir | Out-Null
+    Copy-Item -LiteralPath .\maa_remote\__init__.py, .\maa_remote\qq_ui.py, .\maa_remote\plugin.yaml -Destination $PluginDir
+    Copy-Item -LiteralPath .\bridge.py -Destination $DataDir
+    $Bridge | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $DataDir 'bridge.local.json')
+    $Settings | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $PluginDir 'settings.local.json')
+}
+```
+
+| 文件 | 需要知道的字段 |
+| --- | --- |
+| [桥接配置示例](bridge.example.json) → `$DataDir\bridge.local.json` | `device` 与 MAA 设备标识符一致。稍后把 `device_token` 填到 MAA 的用户标识符。SQLite 数据库会在此目录生成 |
+| [插件配置示例](maa_remote/settings.example.json) → `$PluginDir\settings.local.json` | `control_token` 只在插件和桥接间共享。`operators` 必须保留为数组。默认 `bridge_url` 是 `http://127.0.0.1:2829` |
+
+不要把令牌发到 QQ、上传配置或共享含令牌的截图。如果手工配置，两个令牌各用 32–128 个英文字母、数字、下划线或短横线，使用独立的随机值。可配置 1–8 名操作员，用户和私聊 ID 各自不能重复。设置了 `operators` 后仅名单生效，未设置时兼容旧版 `owner`。
+
+### 4. 启用插件，启动桥接
+
+```powershell
+hermes @ProfileArgs plugins enable maa_remote
+if ($LASTEXITCODE -ne 0) { throw '请检查 Profile 和插件目录' }
+hermes @ProfileArgs plugins list
+```
+
+首次启用时，Hermes 可能会准备独立的运行环境。等命令执行完，确认列表里 `maa_remote` 显示 `enabled` 和版本 `0.3.0`。如果命令报错或仍显示 `not enabled`，先按终端提示排查环境问题，不要重新生成配置或改动 MAA 的绑定。
+
+等 Gateway 没有进行中的会话或待投递工作，再按原来的启动方式重启**同一个** Gateway。不要额外启动第二个实例。私聊发送 `/maa help`，应收到「MAA 命令帮助」。
+
+用本机文本编辑器打开上一步的 `bridge.local.json`，找到 `device_token` 备用。运行下列命令后保留该窗口，看到 `MAA bridge: http://127.0.0.1:2829` 表示桥接已开始监听。
+
+```powershell
+python (Join-Path $DataDir 'bridge.py') --config (Join-Path $DataDir 'bridge.local.json') --port 2829
+```
+
+此时私聊发送 `/maa status`。首次安装且还没配置 MAA 时，预期显示「尚未收到 MAA 轮询」。以后重启电脑也要启动桥接，可直接在上述数据目录运行 `python .\bridge.py --config .\bridge.local.json --port 2829`。启用插件不会自动启动桥接。
+
+### 5. 连接 MAA 并验证
+
+确认 MAA 空闲、旧控制端没有待执行任务，再填写 MAA 的远程控制设置。
+
+| MAA 设置项 | 填写内容 |
+| --- | --- |
+| 获取任务端点 | `http://127.0.0.1:2829/maa/getTask` |
+| 汇报状态端点 | `http://127.0.0.1:2829/maa/reportStatus` |
+| 用户标识符 | `bridge.local.json` 中的 `device_token` 值，不含引号 |
+| 设备标识符 | 保留原值，与 `device` 完全一致 |
+
+启用远程控制，使用 MAA 的「测试连接」，等待几秒后在授权私聊依次验证。
+
+| 发送 | 预期结果 |
+| --- | --- |
+| `/maa status` | 显示「连接正常」及最近轮询时间。尚无有效心跳时，运行状态可能未确认 |
+| `/maa list` | 显示「主设备」和当前标记 |
+| `/maa results` | 显示结果查询菜单或文字命令。新安装没有历史记录是正常的 |
+
+以上查询不会下发游戏任务。若还需验证回报链路，发送 `/maa heartbeat` 会提交一次**新的心跳检查**，稍后可用 `/maa result heartbeat` 查询。确认设备和运行状态后，再按[文字命令](#文字命令)选择是否实际启动游戏任务。
+
+### 首次安装排障
+
+| 现象 | 优先检查 |
+| --- | --- |
+| `/whoami` 没有回复 | 先检查 Hermes 的 QQ Bot 连接、配对和白名单 |
+| `/whoami` 正常，`/maa help` 未识别 | 检查命令权限、Profile 和启用状态。`plugin.yaml` 应直接位于 `plugins\maa_remote`，避免多套一层目录 |
+| 显示「访问受限」 | 用同一机器人私聊重新确认 OpenID，核对 `operators` 中的三个字段 |
+| 菜单正常但桥接未响应 | 菜单由插件生成。检查桥接窗口、端口和 `bridge_url`。若修改端口，插件、桥接和 MAA 两个端点须同步 |
+| HTTP 403 或一直没有轮询 | 插件报 403 时核对两份 `control_token`。MAA 连接失败时核对设备标识符、`device_token` 和两个端点 |
+| 只有普通文字 | 检查 QQ 适配器的 Markdown 支持和插件的 `qq_interactions`。仍可手动输入命令。[设备名兼容补丁](compat/README.md)仅针对特定版本的纯文本格式问题，首次安装通常无需应用 |
+
+**跨机器、WSL 或 Docker**　插件与桥接必须共享回环网络。桥接只监听 IPv4 回环。若 MAA 无法访问该回环，可在受信任的内网或 VPN 使用 HTTPS 反向代理，仅转发上表的两个 MAA 路径，允许正常轮询（默认约每秒一次）。不要转发 `/control/command` 或向公网开放桥接端口。明文 HTTP 示例仅适用于同机回环。
+
+### 升级与回退
+
+- **升级前**确认 MAA 空闲且没有未决任务，停止相关服务后备份插件、桥接、两份本地配置及完整数据库目录。配套更新插件的三个程序文件和 `bridge.py`，保留本地 JSON、设备标识和数据库。重新启动后用 `/maa status` 验证。
+- **撤销首次安装时**，先在 MAA 桌面核对空闲，恢复原端点、用户标识符及原开关状态。如果原来有控制端，确认它正常后再关闭新桥接。在桥接窗口按 Ctrl+C 退出。用同一 Profile 执行 `hermes plugins disable maa_remote`（命名 Profile 示例为 `hermes -p game plugins disable maa_remote`），重启对应 Gateway。保留本地数据以便恢复。
 
 ## 在 QQ 中使用
 
@@ -171,6 +275,28 @@ python -m unittest discover -s tests -v
 桥接首次打开原有状态库时，会在事务中添加批次、关联任务、回报与确认时间字段和索引，并建立停止请求与启动项的关联表 `stop_overlaps`。仅对下发和回报时间能确定先后的历史记录补建关联，旧记录时间相同或缺失时无法可靠还原先后。原始回报不改写。旧启动记录按同一设备内相同创建时间归为一批，这只能近似还原旧批次。新批次有独立标识。保留原任务 UUID、结果和截图。旧心跳没有可核实的回报时间，请重新发起心跳。
 
 后续升级前应先确认设备空闲，停服后备份配置和完整状态库。主设备使用配置目录下的 `maa-state.sqlite3`，其他设备使用独立数据库。请勿将不同设备的数据库互换。
+
+## 本地测试
+
+在包根目录以 Python 3.10+ 运行：
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+单元测试仅需 Python 标准库，使用回环 HTTP、临时 SQLite、模拟会话和模拟 MAA。无需 QQ 凭据、模拟器或模型密钥。
+
+以下冒烟测试需要另行准备独立环境，不会随单元测试自动运行。
+
+- `tests/smoke_hermes.py` 使用已安装的 Hermes 检查插件发现与命令分派。
+- `tests/smoke_qq_scope.py` 需要 Hermes 的 Gateway 模块，模拟私聊路由和授权变更。
+- `tests/smoke_qq_media.py` 需要 Windows、Hermes 和已安装的 QQ Bot 适配器，使用模拟上传与消息接口。
+- `tests/smoke_qq_ui.py` 使用相同环境，模拟 QQ 单聊菜单、点击后回传的命令、后台回执与纯文本回退。四个冒烟脚本均使用临时 Hermes 目录并关闭自动安装依赖。
+- `tests/smoke_qq_devices.py` 另行检查 QQ 适配器实际构造的纯文本和 Markdown 消息体，模拟网络接口。可用临时目录中的适配器副本对照复测，见[兼容补丁说明](compat/README.md)。
+
+单独复测关键流程可运行 `python -B -m unittest discover -s tests -p test_workflows.py -v`。其中包含停止时序、重复停止、跨重启复查、旧库迁移、SQLite 写锁和入队响应丢失测试。模拟测试不能确认实际 QQ 送达或特定 MAA 版本的执行效果。
+
+历史版本说明见 [v0.2.1](V0.2.1-README.md)、[v0.2.2](V0.2.2-README.md)、[v0.2.3](V0.2.3-README.md) 和 [v0.3.0](V0.3.0-README.md)。
 
 ## 来源与致谢
 

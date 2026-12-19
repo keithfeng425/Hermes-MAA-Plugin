@@ -1,4 +1,4 @@
 name: maa_remote
-version: "0.2.3"
+version: "0.3.0"
 description: "MAA remote control for Hermes"
 kind: standalone
