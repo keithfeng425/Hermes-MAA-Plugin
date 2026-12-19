@@ -1,0 +1,6 @@
+{
+  "alias": "主设备",
+  "device": "YOUR_MAA_DEVICE_ID",
+  "device_token": "REPLACE_DEVICE_TOKEN",
+  "control_token": "REPLACE_CONTROL_TOKEN"
+}
