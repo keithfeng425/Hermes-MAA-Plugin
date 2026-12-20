@@ -64,6 +64,7 @@ maa-capture-*.jpg
 maa-capture-*.jpeg
 
 # Local maintenance, staging and backup copies
+/archive/
 /Install-V021.ps1
 /check_idle.py
 backup*/
