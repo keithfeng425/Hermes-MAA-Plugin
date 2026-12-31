@@ -12,6 +12,7 @@ import uuid
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 TASK_TYPES = {"linkstart":"LinkStart","stop":"StopTask","heartbeat":"HeartBeat","screenshot":"CaptureImageNow"}
 ALIAS_GROUPS = {
@@ -37,6 +38,7 @@ RECHECK_DELAY = 3
 RECHECK_WINDOW = 15
 DB_TIMEOUT = 2  # Leave time for an HTTP error before the plugin's 5 s deadline.
 HEARTBEAT_FRESH = 60
+LEVEL_LEASE_SECONDS = 120
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_BODY = 4 * ((MAX_IMAGE + 2) // 3) + 65536
 LABELS = {kind: names[1] for kind, names in ALIAS_GROUPS.items()}
@@ -62,6 +64,19 @@ class Problem(Exception):
 def equals(given, expected):
     return isinstance(given, str) and hmac.compare_digest(given.encode(), expected.encode())
 
+class _LevelLease(NamedTuple):
+    key: str
+    write: bool
+    deadline: float
+
+def _level_error(code, text=None):
+    return {"level_error": code, "text": text or {
+        "changed": "当前设备已变更，请重新发送 /maa level。",
+        "busy": "正在操作关卡，请稍后再试。",
+        "expired": "本次关卡操作已失效，请重新发送 /maa level。",
+        "uncertain": "上次关卡切换结果未确认，请先用 /maa level 核对，再切换或启动。",
+    }[code]}
+
 class Bridge:
     def __init__(self, db_path, device, device_token, control_token, clock=time.time):
         if (
@@ -72,6 +87,7 @@ class Bridge:
             raise ValueError("请配置设备标识符和两个不同的随机令牌（至少 32 字符）")
         self.db_path, self.device, self.device_token, self.control_token = db_path, device, device_token, control_token
         self.clock = clock
+        self._level_lease = None
         with self.tx() as db:
             db.execute("CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, val TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS tasks(
@@ -295,6 +311,75 @@ class Bridge:
             return f"{LABELS[previous['type']]}等待回报超时，可能仍在运行。请用 /maa heartbeat 确认空闲后再启动。"
         return None
 
+    def level_lease(self):
+        lease = self._level_lease
+        return lease if lease and time.monotonic() < lease.deadline else None
+
+    @staticmethod
+    def _level_unconfirmed(db):
+        # A write marks this device BEFORE the helper can run. Only its live
+        # owner (or a subsequently verified read) can clear the durable marker.
+        return db.execute("SELECT 1 FROM meta WHERE name='level_unconfirmed'").fetchone() is not None
+
+    def _level_block(self, db):
+        if self.level_lease():
+            return _level_error("busy")
+        if self._level_unconfirmed(db):
+            return _level_error("uncertain")
+        return None
+
+    def _level_write_block(self, db, now):
+        reason = self._launch_block(db, now)
+        if reason:
+            return reason
+        if db.execute("""SELECT 1 FROM tasks WHERE result IS NULL AND retired IS NULL
+                         AND expires > ? LIMIT 1""", (now,)).fetchone():
+            return "当前设备有待处理或执行中的任务，请先用 /maa status 核对。"
+        poll = db.execute("SELECT val FROM meta WHERE name='last_poll'").fetchone()
+        if not poll or not 0 <= now - float(poll["val"]) <= POLL_FRESH:
+            return "尚未确认当前设备在线，请先用 /maa status 核对。"
+        beat = db.execute("""SELECT * FROM tasks WHERE type='HeartBeat' AND result='SUCCESS'
+                             AND reported < expires ORDER BY rowid DESC LIMIT 1""").fetchone()
+        if beat and beat["payload"] and now - beat["created"] <= HEARTBEAT_FRESH:
+            return "最近心跳显示设备忙，请用 /maa heartbeat 确认空闲。"
+        return None
+
+    def coordinate_level(self, request, alias, revision):
+        """Called under the router lock. No transaction spans an external operation."""
+        op = request["op"]
+        if op != "target" and (request["device"] != self.device or request["revision"] != revision):
+            return _level_error("changed")
+        with self.tx(timeout=DB_TIMEOUT) as db:
+            lease = self.level_lease()
+            if op == "begin" and lease:
+                return _level_error("busy")
+            if op in ("check", "end") and (not lease or not equals(request["lease"], lease.key)):
+                return _level_error("expired")
+            uncertain = self._level_unconfirmed(db) and not (lease and lease.write)
+            if op == "begin" and uncertain and request["write"]:
+                return _level_error("uncertain")
+            if (op == "begin" and request["write"]) or (op == "check" and lease.write):
+                reason = self._level_write_block(db, self.clock())
+                if reason:
+                    return _level_error("busy", "未切换关卡。" + reason)
+                if op == "begin":
+                    db.execute("INSERT INTO meta VALUES ('level_unconfirmed', '1')")
+            if op == "begin":
+                # Publish both read and write leases before releasing the same
+                # transaction lock that serializes task submission.
+                self._level_lease = _LevelLease(request["lease"], request["write"],
+                                                time.monotonic() + LEVEL_LEASE_SECONDS)
+            elif op == "end":
+                # Writes may only start from a known state. A clean read alone
+                # says nothing about an earlier interrupted write.
+                if request["outcome"] == "verified" or (lease.write and request["outcome"] == "clean"):
+                    db.execute("DELETE FROM meta WHERE name='level_unconfirmed'")
+                    uncertain = False
+                elif lease.write:
+                    uncertain = True
+                self._level_lease = None
+        return {"level": {"device": self.device, "alias": alias, "revision": revision, "uncertain": uncertain}}
+
     @staticmethod
     def _heartbeat_detail(db, row, show_uuid):
         current = row["payload"]
@@ -404,6 +489,9 @@ class Bridge:
             lines.append("💓 正在等待停止后的心跳。")
         else:
             lines.append("💓 运行状态未确认，用 /maa heartbeat 查询。")
+        level_block = self._level_block(db)
+        if level_block:
+            lines.append("⚠️ " + level_block["text"])
         if block:
             lines.append("⚠️ " + block)
         elif recent and recent["type"] == "StopTask":
@@ -540,6 +628,11 @@ class Bridge:
                     return {"text":"已找到原批次，未重复提交。\n"+self._batch(db, rows, now, device_tag, show_uuid)["text"],
                             "ids":[r["id"] for r in rows], "notify":True, "show_uuid":show_uuid}
             if launch:
+                # Check in the same BEGIN IMMEDIATE transaction as enqueue.
+                # Keep original batch replay above this gate strictly read-only.
+                level_block = self._level_block(db)
+                if level_block:
+                    return level_block
                 reason = self._launch_block(db, now)
                 if reason:
                     return {"text":f"⚠️ 未启动{device_tag}。{reason}"}
@@ -597,7 +690,7 @@ class Bridge:
             return {"text":msg,"ids":ids,"notify":launch,"show_uuid":show_uuid}
 
 class DeviceRouter:
-    """Single authorized operator, multiple explicitly enrolled MAA devices."""
+    """One shared route for authorized operators and enrolled MAA devices."""
     def __init__(self, config_path, cfg):
         root=config_path.resolve().parent
         extra=cfg.get("devices",{})
@@ -611,6 +704,7 @@ class DeviceRouter:
         self.guard=threading.Lock()
         self.launch_guard=threading.Lock()
         self.root=self.active=primary
+        self.revision = None
         self.names={}
         self.by_id={}
         self.db=root/"maa-routing.sqlite3"
@@ -639,16 +733,39 @@ class DeviceRouter:
                     and all(self.valid_alias(n) for n in names)
                     and data.get("active") in names):
                     self.names,self.active=names,data["active"]
+                    self.revision = data.get("revision")
             self.signature=signature
+        if not isinstance(self.revision, str) or not TASK_UUID.fullmatch(self.revision):
+            self.save(self.names, self.active)
 
     @staticmethod
     def valid_alias(name):
         return isinstance(name,str) and 1<=len(name)<=24 and all(c.isalnum() or c in "_-" for c in name)
 
-    def save(self):
-        with closing(sqlite3.connect(self.db)) as db, db:
+    def save(self, names, active):
+        revision = str(uuid.uuid4())
+        with closing(sqlite3.connect(self.db, timeout=DB_TIMEOUT)) as db, db:
             db.execute("INSERT OR REPLACE INTO settings VALUES('routes',?)",
-                       (json.dumps({"base":self.signature,"names":self.names,"active":self.active}),))
+                       (json.dumps({"base":self.signature,"names":names,"active":active,"revision":revision}),))
+        self.names, self.active, self.revision = names, active, revision
+
+    @staticmethod
+    def _level_request(body):
+        request = body["level"]
+        if (body.get("args") != "level" or "capture_after" in body or "batch_id" in body
+                or not isinstance(request, dict) or request.get("op") not in ("target", "begin", "check", "end")):
+            raise Problem(400, "无效关卡请求")
+        op = request["op"]
+        if op != "target":
+            key = request.get("lease")
+            if (not isinstance(request.get("device"), str) or not isinstance(request.get("revision"), str)
+                    or not isinstance(key, str) or not TASK_UUID.fullmatch(key) or uuid.UUID(key).version != 4):
+                raise Problem(400, "无效关卡请求")
+        if op == "begin" and not isinstance(request.get("write"), bool):
+            raise Problem(400, "无效关卡操作类型")
+        if op == "end" and request.get("outcome") not in ("clean", "unknown", "verified"):
+            raise Problem(400, "无效关卡确认状态")
+        return request
 
     def request(self,path,auth,body):
         if path in ("/maa/getTask","/maa/reportStatus"):
@@ -667,19 +784,27 @@ class DeviceRouter:
         bits=raw.split()
         action=bits[0].casefold() if bits else ""
         with self.guard:
+            current = self.by_id[self.names[self.active]]
+            if "level" in body:
+                return current.coordinate_level(self._level_request(body), self.active, self.revision)
             if action=="list" and len(bits)==1:
                 return {"text":"🖥️ 已配置设备："+"、".join(n+("（当前）" if n==self.active else "") for n in self.names)}
             if action=="switch" and len(bits)==2:
                 if bits[1] not in self.names: return {"text":"设备不存在，用 /maa list 查看。"}
-                self.active=bits[1]; self.save()
+                if bits[1] != self.active:
+                    if current.level_lease():
+                        return _level_error("busy")
+                    self.save(self.names, bits[1])
                 return {"text":"🖥️ 当前设备："+self.active}
             if action=="rename" and len(bits)==3:
                 old,new=bits[1:]
                 if old not in self.names or not self.valid_alias(new) or new in self.names:
                     return {"text":"设备不存在、名称冲突，或新名称不符合要求。"}
-                self.names[new]=self.names.pop(old)
-                if self.active==old: self.active=new
-                self.save()
+                if current.level_lease():
+                    return _level_error("busy")
+                names = dict(self.names)
+                names[new] = names.pop(old)
+                self.save(names, new if self.active == old else self.active)
                 return {"text":"✅ 已重命名设备："+new}
             if action in ("bind","unbind"):
                 return {"text":"出于安全考虑，请在本机桥接配置中添加或移除受信设备，不在 QQ 传设备凭据。"}

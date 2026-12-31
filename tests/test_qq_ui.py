@@ -31,6 +31,23 @@ def taps(text):
 
 
 class Menus(unittest.TestCase):
+    def test_mobile_main_menu_keeps_long_commands_on_separate_lines(self):
+        lines = qq_ui.menu("", True).splitlines()
+        self.assertIn("**日常查询**", lines)
+        self.assertIn("**任务操作**", lines)
+        self.assertNotIn("预填后手动发送", "\n".join(lines))
+        self.assertNotIn("也可手输", lines[-1])
+        self.assertEqual(taps(lines[-1]), ["/maa help"])
+        self.assertEqual([taps(row) for row in lines if taps(row)], [
+            ["/maa status", "/maa heartbeat"], ["/maa ss", "/maa result ss"], ["/maa level"],
+            ["/maa result start"], ["/maa result"], ["/maa result heartbeat"],
+            ["/maa result stop"], ["/maa results"], ["/maa tasks"], ["/maa help"],
+        ])
+        self.assertFalse(any(taps(row) and drafts(row) for row in lines))
+        self.assertEqual([drafts(row) for row in lines if drafts(row)], [
+            ["/maa linkstart", "/maa start 【填写任务】"], ["/maa stop", "/maa clear"],
+        ])
+
     def test_tag_limits_encoding_and_control_safety(self):
         for key in ("", "tasks", "results"):
             page = qq_ui.menu(key, True)
@@ -47,12 +64,17 @@ class Menus(unittest.TestCase):
                     self.assertEqual(tag.attrib["reference"], "false")
             for command in taps(page):
                 self.assertIn(command, ("/maa", "/maa help", "/maa tasks", "/maa results", "/maa status",
-                                       "/maa ss", "/maa heartbeat", "/maa result", "/maa result ss",
+                                       "/maa ss", "/maa heartbeat", "/maa level", "/maa result", "/maa result ss",
                                        "/maa result start", "/maa result heartbeat", "/maa result stop"))
         menu = qq_ui.menu("", True)
-        self.assertEqual(set(drafts(menu)), {"/maa linkstart", "/maa start ", "/maa stop", "/maa clear"})
+        self.assertIn("/maa level", taps(menu))
+        self.assertIn("选关", menu)
+        custom = "/maa start 【填写任务】"
+        self.assertEqual(set(drafts(menu)), {"/maa linkstart", custom, "/maa stop", "/maa clear"})
         self.assertEqual(drafts(qq_ui.menu("results", True)), ["/maa result ", "/maa result batch "])
         tasks = drafts(qq_ui.menu("tasks", True))
+        self.assertIn(custom, tasks)
+        self.assertNotIn("/maa start", [c.strip() for c in drafts(menu) + tasks])
         for name in qq_ui.TASKS:
             self.assertIn("/maa start " + name, tasks)
         self.assertIn("/maa start 基建,信用,领取奖励", tasks)

@@ -65,6 +65,9 @@ maa-capture-*.jpeg
 
 # Local maintenance, staging and backup copies
 /archive/
+# Windows GUI probes bound to a specific local test installation
+/tests/level_probe/
+/tests/smoke_level_windows.py
 /Install-V021.ps1
 /check_idle.py
 backup*/

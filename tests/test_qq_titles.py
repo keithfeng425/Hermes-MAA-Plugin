@@ -3,6 +3,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.error import HTTPError
 
@@ -26,12 +27,12 @@ class Titles(unittest.TestCase):
         body = dict(args=args, want_image=image, **params)
         return self.router.request("/control/command", "Bearer " + cfg["control_token"], body)
 
-    def send(self, args, interactive=True):
+    def send(self, args, interactive=True, ctx=None):
         with (patch.object(maa_remote, "_settings", return_value=self.cfg),
               patch.object(maa_remote, "_rpc", side_effect=self.rpc),
               patch.object(maa_remote, "_interactive", return_value=interactive),
               patch.object(maa_remote, "_FAST_POLLS", 0)):
-            return asyncio.run(maa_remote._handle(args, source=OWNER))
+            return asyncio.run(maa_remote._handle(args, source=OWNER, ctx=ctx))
 
     def check_title(self, text, title):
         self.assertEqual(text.splitlines()[0], "## " + title)
@@ -51,9 +52,19 @@ class Titles(unittest.TestCase):
                 self.assertNotIn("<qqbot", plain)
         self.assertEqual(self.send("help"), "## " + self.send("help", False))
 
+    def test_custom_task_drafts_do_not_launch_if_sent_unedited(self):
+        for page in ("", "tasks"):
+            commands = [cmd for cmd in drafts(self.send(page)) if "填写任务" in cmd]
+            self.assertEqual(len(commands), 1)
+            self.assertNotIn("ids", self.rpc(self.cfg, commands[0].strip().removeprefix("/maa ")))
+        self.assertEqual(self.router.request("/maa/getTask", "", {"device":"sim", "user":"A"*40})["tasks"], [])
+
     def test_desktop_batch_with_uuid_counts_and_nested_status(self):
         ack = self.send("start base,mall --uuid")
         self.check_title(ack, "✅ 已添加 2 项任务 [主设备]")
+        self.assertIn("/maa result start", drafts(ack))
+        self.assertNotIn("/maa ss", drafts(ack))
+        self.assertNotIn("结束后会发回执", ack)
         raw = self.send("result start --uuid", False)
         self.assertTrue(raw.startswith("📋 启动批次 [主设备] · 成功 0/2 · 待处理 2\n"))
         self.assertNotIn("<qqbot", raw)
@@ -137,6 +148,40 @@ class Titles(unittest.TestCase):
                 data = {"image":{"task":"sim"}}
                 reply = maa_remote._render(data, IDENTITY, interactive=True)
                 self.assertEqual(self.check_title(reply, title), maa_remote._render(data, IDENTITY))
+
+    def test_queued_launch_links_only_prefill_and_keep_exact_batch(self):
+        ctx = SimpleNamespace(apost_message=AsyncMock())
+        with patch.object(maa_remote, "_notify", new=AsyncMock()):
+            reply = self.send("linkstart", ctx=ctx)
+        body = self.check_title(reply, "✅ 已添加 1 项任务 [主设备]")
+        summary, footer = body.split("\n\n***\n")
+        self.assertIn("• 一键长草\n\n等待 MAA 领取，结束后会发回执。\n结果明确时附截图。", summary)
+        progress, screenshot = summary.splitlines()[-2:]
+        self.assertEqual(drafts(progress), ["/maa result start"])
+        self.assertEqual(drafts(screenshot), ["/maa ss"])
+        self.assertEqual(taps(summary), [])
+        self.assertNotIn("/maa ", summary)
+        self.assertEqual(summary.count('reference="false"'), 2)
+        task, = self.router.request("/maa/getTask", "", {"device":"sim", "user":"A"*40})["tasks"]
+        self.assertEqual(task["type"], "LinkStart")
+        batch = "/maa result batch " + task["id"]
+        self.assertEqual(drafts(footer), [batch, batch + " --uuid"])
+        self.assertIn("/maa result ss", taps(footer))
+        ctx.apost_message.assert_not_awaited()
+
+    def test_plain_launch_ack_keeps_copyable_commands(self):
+        with patch.object(maa_remote, "_notify", new=AsyncMock()):
+            reply = self.send("start", False, ctx=SimpleNamespace(apost_message=AsyncMock()))
+        self.assertIn("进度 /maa result start · 未收到图片可用 /maa ss", reply)
+        self.assertNotIn("<qqbot", reply)
+
+    def test_oversized_launch_links_fall_back_to_whole_original_text(self):
+        tid = "12345678-1234-1234-1234-123456789abc"
+        raw = ("✅ 已添加 1 项任务 [主设备]\n• " + "关" * 3800
+               + "\n等待 MAA 领取，结束后会发回执，结果明确时附截图。\n进度 /maa result start · 未收到图片可用 /maa ss")
+        reply = qq_ui.present({"text":raw, "ids":[tid]}, "linkstart", interactive=True)
+        self.assertEqual(reply.removeprefix("## "), raw)
+        self.assertLessEqual(len(reply.encode("utf-16-le")), 7800)
 
     def test_receipt_states_preserve_details(self):
         tid = "12345678-1234-1234-1234-123456789abc"

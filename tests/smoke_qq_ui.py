@@ -81,6 +81,21 @@ async def exercise():
         assert f"（UUID：{tid}）" in reply and "<qqbot-cmd-input" in reply
         assert (await post(target, reply, plugin_id="maa_remote"))["ok"]
         assert adapter._api_request.await_args.args[2]["markdown"]["content"] == reply
+        launch = await receive("/maa start", 5)
+        ack = ("✅ 已添加 1 项任务 [主设备]\n• 一键长草\n"
+               "等待 MAA 领取，结束后会发回执，结果明确时附截图。\n进度 /maa result start")
+        with (patch.object(maa_remote, "_rpc", return_value={"text":ack, "ids":[tid], "notify":True}),
+              patch.object(maa_remote, "_notify", new=AsyncMock())):
+            reply = await maa_remote._handle(launch.get_command_args(), source=launch.source,
+                                             ctx=SimpleNamespace(apost_message=AsyncMock()))
+        assert (await adapter.send(chat, reply, reply_to=launch.message_id)).success
+        body = adapter._api_request.await_args.args[2]
+        assert body["msg_id"] == "5" and body["markdown"]["content"] == reply
+        summary = reply.partition("\n\n***\n")[0]
+        links = re.findall(r'<qqbot-cmd-input text="([^"]+)" show="([^"]+)" reference="false" />', summary)
+        assert [(unquote(cmd), unquote(label)) for cmd, label in links] == [
+            ("/maa result start", "/maa result start"), ("/maa ss", "/maa ss")]
+        assert "<qqbot-cmd-enter" not in summary
         adapter._markdown_support = False
         assert await maa_remote._handle("result start --uuid", source=event.source) == raw
         plain = await maa_remote._handle("", source=event.source)

@@ -13,6 +13,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
 
 from . import qq_ui
+from .level import LevelService
+
+_levels = LevelService()
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -21,13 +24,15 @@ class NoRedirect(HTTPRedirectHandler):
 class ConfigError(ValueError):
     pass
 
-def _rpc(cfg, args, want_image=False, *, capture_after=None, batch_id=None):
+def _rpc(cfg, args, want_image=False, *, capture_after=None, batch_id=None, level=None):
     url = cfg.get("bridge_url", "http://127.0.0.1:2829")
     token = cfg["control_token"]
     if (not isinstance(url, str) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/?", url)
         or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
         raise ConfigError("invalid local configuration")
     payload={"args":args,"want_image":want_image}
+    if level is not None:
+        payload["level"] = level
     if batch_id is not None:
         payload["batch_id"]=batch_id
     if capture_after is not None:
@@ -401,6 +406,53 @@ async def _launch(cfg, args):
             "unconfirmed_batch_id":batch_id}
 
 
+async def _level_command(raw_args, cfg, identity, interactive, source, ctx):
+    def authorized(key):
+        try:
+            current = _settings()
+            return current == cfg and key in _operators(current)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
+    def adapter_for_dm():
+        if ctx is None:
+            return None
+        try:
+            from gateway import plugin_messages
+            from hermes_cli.plugin_messages import _gateway_loop
+            runner, loop = _gateway_loop()
+            if (runner and loop is asyncio.get_running_loop()
+                    and _from_source(plugin_messages.bound_route()) == identity):
+                return runner._delivery_adapter_for(source)
+        except (AttributeError, ImportError, LookupError, RuntimeError, TypeError, ValueError):
+            pass
+        return None
+
+    # Pin the inbound QQ message now. A later command can change the adapter's
+    # last-message cache while the UI helper is running.
+    adapter = adapter_for_dm()
+    ref = getattr(source, "message_id", None)
+    if not ref and adapter is not None:
+        ref = getattr(adapter, "_last_msg_id", {}).get(identity[2])
+
+    async def send(page, index, count):
+        if adapter is not None and ref and index < 4:
+            if adapter_for_dm() is not adapter or not authorized(identity):
+                return False
+            try:
+                sent = await asyncio.wait_for(adapter.send(identity[2], page, reply_to=ref), 15)
+                return bool(getattr(sent, "success", False))
+            except Exception:
+                return False
+        if count == 1:
+            return None
+        return bool(ctx and await _deliver(ctx, identity, page))
+
+    parts = raw_args.strip().split(maxsplit=1)
+    return await _levels.handle(parts, identity, cfg, interactive, _rpc, authorized, send,
+                                argument=parts[1] if len(parts) == 2 else "")
+
+
 async def _handle(raw_args, *, platform="", source=None, ctx=None):
     identity = _from_source(source)
     caller_platform = getattr(platform, "value", platform)
@@ -431,6 +483,10 @@ async def _handle(raw_args, *, platform="", source=None, ctx=None):
     interactive = _interactive(cfg, source)
     if not bits or (len(bits) == 1 and action in ("help", "tasks", "results")):
         return qq_ui.menu(action, interactive)
+    if action == "level":
+        return await _level_command(raw_args, cfg, identity, interactive, source, ctx)
+    if action == "start" and len(bits) == 1:
+        raw_args = action = "linkstart"
     requested_uuid = "--uuid" in raw_args.casefold().split()
 
     def present(reply):
@@ -505,4 +561,4 @@ def register(ctx):
     async def handler(raw_args, *, platform="", source=None):
         return await _handle(raw_args,platform=platform,source=source,ctx=ctx)
     ctx.register_command("maa", handler=handler, description="控制已授权的 MAA 桌面实例",
-                         args_hint="help | status | results | result | tasks | start | linkstart | stop | clear | heartbeat | ss | list | switch | rename", **options)
+                         args_hint="help | level [完整关卡名] | status | results | result | tasks | start | linkstart | stop | clear | heartbeat | ss | list | switch | rename", **options)
