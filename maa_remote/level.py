@@ -73,6 +73,20 @@ def _suggest(name, choices):
     return min(choices, key=score)
 
 
+def _current_label(view):
+    if not view.get("unavailable"):
+        return view["selected"]
+    # Only the stored stage code survives on collapsed rows. Never use this
+    # translation to construct choices or authorize a selection.
+    stage = view["stage"]
+    daily = {"AP": "红票", "CE": "龙门币", "CA": "技能", "LS": "经验", "SK": "碳"}
+    chip = re.fullmatch(r"PR-([ABCD])-([12])", stage)
+    if chip:
+        pair = {"A": "奶/盾", "B": "术/狙", "C": "先/辅", "D": "近/特"}[chip[1]]
+        return pair + ("芯片" if chip[2] == "1" else "芯片组") + "（今日不可选）"
+    return daily.get(stage, stage) + "（今日不可选）"
+
+
 def _validate(view, statuses):
     if (not isinstance(view, dict) or view.get("status") not in statuses
             or not all(isinstance(view.get(k), str) for k in
@@ -84,7 +98,11 @@ def _validate(view, statuses):
             or not all(isinstance(label, str) and label.strip() for label in view["choices"])
             or not 0 <= view["index"] <= len(view["choices"])
             or (view["index"] and view["selected"] != view["choices"][view["index"]-1])
-            or ((view["mode"] != "single" or not view["index"]) and not view["readonly"])):
+            or type(view.get("unavailable", False)) is not bool
+            or (view["mode"] != "single" and not view["readonly"])
+            or (view.get("unavailable") and (view["index"] != 0 or not view["stage"].strip()
+                                            or view["selected"] != view["stage"]))
+            or (not view["index"] and not (view.get("unavailable") or view["readonly"]))):
         raise LevelError("关卡、选项或提示读取不完整，请重新查询。")
     return view
 
@@ -164,7 +182,7 @@ class LevelService:
                     self.menus[identity] = Menu(_route(target), instance, view, key)
                     return pages[0]
             else:
-                pages = qq_ui.level_pages(target["alias"], view["selected"], view["choices"], view["tips"],
+                pages = qq_ui.level_pages(target["alias"], _current_label(view), view["choices"], view["tips"],
                                           key, interactive=interactive, notice=message, readonly=view["readonly"])
             if not pages:
                 raise LevelError("无法生成完整关卡列表，请重新查询。")
@@ -227,8 +245,13 @@ class LevelService:
                 if locked["uncertain"]:
                     if view["mode"] != "single":
                         raise LevelError("上次换关结果未确认，请先恢复单关卡设置后重新查询。")
-                    await _persisted(instance, view)
-                    outcome = "verified"
+                    if not view["index"]:
+                        # Reading the same saved code twice cannot independently
+                        # confirm an interrupted write when the UI has no label.
+                        view["readonly"] = "上次换关结果未确认，请在 MAA 选择可用关卡后重新查询。"
+                    else:
+                        await _persisted(instance, view)
+                        outcome = "verified"
                 if name and previous and _signature(view) != _signature(previous.view):
                     name, message = "", CHANGED
                 if name and view["readonly"]:

@@ -171,7 +171,20 @@ function Test-SameChoices($A, $B) {
     return $true
 }
 
-function Read-StageCombo($Combo, $Panel, $Tips) {
+function Test-HiddenStageSelection($Combo) {
+    # WPF can omit a collapsed selection from FindAll entirely. Require
+    # independent selection evidence; a missing or scrolled row isn't enough.
+    $selection = $Combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
+    if ($selection.Count -ne 1) { return $false }
+    $item = $selection[0]
+    $info = $item.Current
+    return ($info.ProcessId -eq $ownerId -and $info.ClassName -eq 'ListBoxItem' -and
+        $info.Name -like '*FightTaskUserControlModel+StageSourceItem' -and
+        $info.IsOffscreen -and ($info.BoundingRectangle.IsEmpty -or $info.BoundingRectangle.Height -le 0) -and
+        $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected)
+}
+
+function Read-StageCombo($Combo, $Panel, $Tips, $Slot) {
     if (!$Combo.Current.IsEnabled -or $Combo.Current.ProcessId -ne $ownerId) { Stop-Level '关卡下拉框不可用。' }
     $expand = $Combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     $wasClosed = $expand.Current.ExpandCollapseState -eq 'Collapsed'
@@ -195,31 +208,45 @@ function Read-StageCombo($Combo, $Panel, $Tips) {
             # still have a layout rectangle and must remain in the menu.
             $rect = $row.Current.BoundingRectangle
             $hidden = $row.Current.IsOffscreen -and ($rect.IsEmpty -or $rect.Height -le 0)
-            if ($hidden -and !$chosen) { continue }
+            if ($hidden) {
+                if ($chosen) { $current += 0 }
+                continue
+            }
             $label = $row.FindFirst($desc,$all).Current.Name
             if ([string]::IsNullOrWhiteSpace($label) -or !$row.Current.IsEnabled) { Stop-Level '无法完整读取关卡名称。' }
-            if (!$hidden) { $labels += $label; $items += $row }
+            $labels += $label
+            $items += $row
             if ($chosen) {
-                $current += $(if ($hidden) { 0 } else { $labels.Count })
+                $current += $labels.Count
                 $selected = $label
             }
         }
-        if ($current.Count -ne 1 -or !$labels.Count) { Stop-Level '关卡列表或当前选项读取不完整，请重新查询。' }
+        if ($current.Count -gt 1 -or !$labels.Count) { Stop-Level '关卡列表或当前选项读取不完整，请重新查询。' }
         $state = Read-TaskConfig
         if ($state.active -ne $state.task -or !$Panel.idle.Current.IsEnabled -or
             $Panel.gear.Current.Name -notmatch 'IsChecked:True$') {
             Stop-Level '理智作战设置面板或运行状态发生变化。'
         }
+        $stage = $state.plan[$Slot]
+        $unavailable = !$current.Count -or $current[0] -eq 0
+        if ($unavailable) {
+            if ([string]::IsNullOrWhiteSpace($stage) -or !(Test-HiddenStageSelection $Combo)) {
+                Stop-Level '关卡列表或当前选项读取不完整，请重新查询。'
+            }
+            # A collapsed row has no text child. Its saved code is display-only.
+            $current = @(0)
+            $selected = $stage
+        }
         $result = [ordered]@{
             profile=$state.name; task=$state.task; mode=$state.mode; selector=$state.selector
             choices=$labels; index=$current[0]; selected=$selected; tips=$Tips
-            stage=$state.plan[0]; readonly=$state.readonly; status='read'
+            stage=$stage; unavailable=$unavailable; readonly=$state.readonly; status='read'
         }
-        if (!$result.index) { $result.readonly = '当前关卡已隐藏，仅供查看。' }
         if ($number -eq 0) { return $result }
         $old = $request.expected
         if ($result.readonly -or !$old -or $old.readonly -or $old.profile -cne $result.profile -or
             $old.task -ne $result.task -or $old.mode -cne $result.mode -or
+            [bool]$old.unavailable -ne $unavailable -or ($unavailable -and $old.stage -cne $stage) -or
             ($null -ne $old.selector -and $old.selector -cne $result.selector) -or
             !(Test-SameChoices $old.choices $labels) -or $number -gt $items.Count) {
             $result.status = 'changed'
@@ -268,13 +295,14 @@ function Invoke-Level {
     $result = $null
     $plan = @()
     foreach ($combo in $combos) {
-        $part = Read-StageCombo $combo $panel $tips[0].Current.Name
+        $part = Read-StageCombo $combo $panel $tips[0].Current.Name $plan.Count
         if ($null -eq $result) { $result = $part }
         elseif (!(Test-SameChoices $result.choices $part.choices)) { Stop-Level '多个关卡的选项不一致，请重新查询。' }
-        $plan += $part.selected
+        $plan += $(if ($part.unavailable) { $part.selected + '（不可选）' } else { $part.selected })
     }
     if ($result.mode -eq 'multi') {
         $result.index = 0
+        $result.unavailable = $false
         $result.selected = $plan -join ' → '
     }
     return $result

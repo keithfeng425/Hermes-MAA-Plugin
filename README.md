@@ -1,6 +1,6 @@
 # Hermes MAA 远程控制
 
-**[下载 Windows 安装包 v0.4.0](https://github.com/keithfeng425/Hermes-MAA-Plugin/releases/download/v0.4.0/Hermes-MAA-Plugin-v0.4.0.zip)**　·　[从旧版升级](GUIDE.md#升级与回退)　·　[技术文档与排障](GUIDE.md)
+**[下载 Windows 安装包 v0.4.1](https://github.com/keithfeng425/Hermes-MAA-Plugin/releases/download/v0.4.1/Hermes-MAA-Plugin-v0.4.1.zip)**　·　[从旧版升级](GUIDE.md#升级与回退)　·　[技术文档与排障](GUIDE.md)
 
 在 QQ 私聊里用 `/maa` 选关、启动任务、查进度和收截图。插件通过 Hermes 连接官方 Windows 版 MAA，无需修改 MAA。
 

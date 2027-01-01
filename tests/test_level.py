@@ -61,7 +61,7 @@ class Levels(unittest.IsolatedAsyncioTestCase):
             else:
                 self.writes.append(number)
                 result["status"] = "selected"
-                self.view.update(index=number, selected=result["choices"][number - 1],
+                self.view.update(index=number, unavailable=False, selected=result["choices"][number - 1],
                                  stage=["", "1-7", "PR-C-2"][number - 1])
         return result
 
@@ -267,10 +267,68 @@ class Levels(unittest.IsolatedAsyncioTestCase):
     async def test_incomplete_or_ambiguous_data_never_creates_a_menu(self):
         baseline = self.view
         for bad in [dict(tips=""), dict(index=5), dict(index=0), dict(choices=[]),
+                    dict(index=0, unavailable=True, stage="", selected="AP"),
+                    dict(index=0, unavailable=True, stage="AP", selected="CE"),
+                    dict(index=0, unavailable="yes", stage="AP", selected="AP"),
+                    dict(unavailable=True), dict(unavailable=True, index=0, mode="weekly"),
                     dict(selected="其他"), dict(choices=["", "1-7"]), dict(mode="manual")]:
             self.view = {**baseline, **bad}
             self.assertIn("不完整", await self.cmd())
             self.assertNotIn(ALICE, self.service.menus)
+
+    async def test_hidden_yesterday_keeps_today_menu_writable_without_autoselection(self):
+        self.view.update(index=0, unavailable=True, stage="AP", selected="AP")
+        page = await self.cmd()
+        self.assertIn("**红票（今日不可选）**", page)
+        self.assertIn("末行", page)
+        self.assertNotIn("✅", page)
+        self.assertNotIn("只读", page)
+        commands = [unquote(s) for s in re.findall('<qqbot-cmd-input text="([^"]+)"', page)]
+        token = self.service.menus[ALICE].token
+        self.assertEqual(commands, [f"/maa level {name} @{token}" for name in self.view["choices"]])
+        self.assertEqual(self.writes, [])
+        reply = await self.cmd(commands[2].removeprefix("/maa "))
+        self.assertIn("已切换关卡", reply)
+        self.assertIn("先/辅芯片组", reply)
+        self.assertNotIn("不可选", reply)
+        self.assertEqual(self.writes, [3])
+        self.assertEqual(self.disk.call_count, 2)
+        self.assertIn("✅", await self.cmd())
+
+    async def test_day_change_invalidates_old_draft_even_if_target_is_still_available(self):
+        self.view.update(index=4, selected="红票", stage="AP")
+        self.view["choices"].append("红票")
+        await self.cmd()
+        token = self.service.menus[ALICE].token
+        self.view["choices"].pop()
+        self.view.update(index=0, selected="AP", unavailable=True)
+        page = await self.cmd(f"level 1-7 @{token}")
+        self.assertIn("列表或配置已变化", page)
+        self.assertIn("红票（今日不可选）", page)
+        self.assertNotIn("已切换", page)
+        self.assertFalse(self.writes)
+        self.assertIn("已切换关卡", await self.cmd("level 1-7"))
+
+    async def test_hidden_stage_codes_are_display_only(self):
+        for code, label in [("PR-D-2", "近/特芯片组"), ("PR-C-1", "先/辅芯片"), ("EV-99", "EV-99")]:
+            self.view.update(index=0, unavailable=True, selected=code, stage=code)
+            self.assertIn(label + "（今日不可选）", await self.cmd(interactive=False))
+        self.view.update(mode="weekly", readonly="每周计划")
+        self.assertNotIn("qqbot-cmd-input", await self.cmd())
+        self.assertIn("仅供查看", await self.cmd("level 1-7"))
+        self.assertFalse(self.writes)
+
+    async def test_hidden_readback_cannot_verify_interrupted_write(self):
+        await self.cmd()
+        hidden = dict(self.view, index=0, unavailable=True, selected="AP", stage="AP")
+        self.ui.side_effect = [dict(self.view, status="selected"), hidden, hidden]
+        self.assertIn(level.UNKNOWN, await self.cmd("level 先/辅芯片组"))
+        page = await self.cmd()
+        self.assertIn("红票（今日不可选）", page)
+        self.assertIn("只读", page)
+        self.assertNotIn("qqbot-cmd-input", page)
+        self.assertTrue(self.route["uncertain"])
+        self.disk.assert_not_called()
 
     async def test_failed_or_revoked_multipart_delivery_invalidates_old_token(self):
         await self.cmd()
